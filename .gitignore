@@ -1,0 +1,27 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Rust / Cargo
+backend/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite / React
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Env & Secrets
+.env
+.env.*
+!.env.example
+
+# MySQL / Docker data
+db/data/
+*.sql.gz
+
+# Logs
+*.log
+npm-debug.log*
