@@ -1,0 +1,93 @@
+name: Docker E2E & CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  docker-e2e:
+    name: Full-Stack Docker Compose Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Build and start full stack (MySQL 8 + Rust + Nginx)
+        run: docker compose up -d --build --wait --wait-timeout 300
+
+      - name: Run end-to-end smoke tests against http://localhost:5173
+        run: |
+          set -euo pipefail
+
+          echo "1. Checking frontend SPA (/) and History fallback (/projets)..."
+          curl -fsS http://127.0.0.1:5173/ | grep -q "MGA Pilotage"
+          curl -fsS http://127.0.0.1:5173/projets | grep -q 'id="root"'
+
+          echo "2. Checking Nginx -> Rust API healthcheck (/api/health)..."
+          curl -fsS http://127.0.0.1:5173/api/health | grep -q '"status":"ok"'
+
+          echo "3. Testing bootstrap login (Argon2id + JWT + MySQL 8)..."
+          LOGIN_RES=$(curl -fsS -X POST http://127.0.0.1:5173/api/auth/login \
+            -H "Content-Type: application/json" \
+            -d '{"emailPro":"admin@mygrouparchitecture.ma","password":"MgaAdmin2026!"}')
+          TOKEN=$(echo "$LOGIN_RES" | python3 -c "import sys, json; print(json.load(sys.stdin)['token'])")
+          test -n "$TOKEN"
+
+          echo "4. Checking 11-table clean-slate overview (/api/overview)..."
+          OVERVIEW=$(curl -fsS http://127.0.0.1:5173/api/overview \
+            -H "Authorization: Bearer $TOKEN")
+          echo "$OVERVIEW" | python3 -c "
+          import sys, json
+          d = json.load(sys.stdin)
+          c = d['counts']
+          assert c['DEPARTEMENT'] == 4, f'Expected 4 depts, got {c}'
+          assert c['COLLABORATEUR'] == 1, f'Expected 1 collab, got {c}'
+          assert c['CLIENT'] == 0 and c['PROJET'] == 0, f'Expected clean slate, got {c}'
+          print('Overview verified:', c)
+          "
+
+          echo "5. Testing RG1/RG2/RG4/RG5 + slash-safe Terrain/Project CRUD..."
+          curl -fsS -X POST http://127.0.0.1:5173/api/clients \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"codeClient":"CLI-TEST","nomRaisonSociale":"Client CI","typeClient":"Particulier","iceOuCin":"CI999999","telephone":"+212600000000","adresseClient":"Rabat"}' > /dev/null
+
+          curl -fsS -X POST http://127.0.0.1:5173/api/terrains \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"titreFoncier":"TF-999/R","commune":"Rabat","zoneUrbanistique":"D3","superficieM2":600,"adresseTerrain":"Souissi"}' > /dev/null
+
+          PRJ_RES=$(curl -fsS -X POST http://127.0.0.1:5173/api/projets \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"codeProjet":"PRJ/2026/01","intituleProjet":"Test CI","typeProjet":"Villa","dateDebut":"2026-01-10","dateFinPrevue":"2026-12-31","montantHonorairesHT":200000,"codeClient":"CLI-TEST","titreFoncier":"TF-999/R","matriculeArchitecte":"COL-001"}')
+          echo "$PRJ_RES" | python3 -c "
+          import sys, json
+          p = json.load(sys.stdin)
+          assert len(p['phases']) == 6, f'Expected 6 phases, got {len(p[\"phases\"])}'
+          print('Project + 6 phases verified:', p['codeProjet'])
+          "
+
+          echo "6. Cleaning up test records via slash-safe DELETE..."
+          curl -fsS -X DELETE "http://127.0.0.1:5173/api/projets/item?codeProjet=PRJ%2F2026%2F01" \
+            -H "Authorization: Bearer $TOKEN"
+          curl -fsS -X DELETE "http://127.0.0.1:5173/api/terrains/item?titreFoncier=TF-999%2FR" \
+            -H "Authorization: Bearer $TOKEN"
+          curl -fsS -X DELETE "http://127.0.0.1:5173/api/clients/CLI-TEST" \
+            -H "Authorization: Bearer $TOKEN"
+
+          echo "All Docker E2E checks passed!"
+
+      - name: Print container logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=120
+
+      - name: Teardown Docker stack
+        if: always()
+        run: docker compose down -v
