@@ -3,16 +3,10 @@ FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /app
 
-# Mise en cache des dépendances Cargo
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
-    && rm -rf src
-
-# Compilation du code applicatif réel
 COPY src ./src
-RUN rm -f target/release/mga-pilotage-backend target/release/deps/mga_pilotage_backend* \
-    && cargo build --release
+
+RUN cargo build --release
 
 # Stage 2 — Image runtime minimale
 FROM debian:bookworm-slim
