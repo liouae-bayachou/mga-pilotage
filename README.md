@@ -11,9 +11,9 @@ Application web de gestion opérationnelle et financière basée sur un modèle 
 
 L'application remplace le fonctionnement en silos entre les 3 pôles du cabinet (*Études*, *Autorisations Rokhas*, *Administratif & Financier*) par une base relationnelle unique appliquant strictement les **10 règles de gestion (RG1–RG10)** :
 
-- **11 tables MLD 3FN** : `DEPARTEMENT`, `COLLABORATEUR`, `CLIENT`, `TERRAIN`, `PROJET`, `PHASE_PROJET`, `INTERVENTION`, `DOSSIER_AUTORISATION`, `AVIS_COMMISSION`, `FACTURE`, `REGLEMENT` (+ triggers MySQL **RG4 / ONA** et 5 vues SQL décisionnelles).
+- **11 tables MLD 3FN** : `DEPARTEMENT`, `COLLABORATEUR`, `CLIENT`, `TERRAIN`, `PROJET`, `PHASE_PROJET`, `INTERVENTION`, `DOSSIER_AUTORISATION`, `AVIS_COMMISSION`, `FACTURE`, `REGLEMENT` (+ triggers MySQL **RG4 / ONA** et 5 vues SQL décisionnelles). La table `COLLABORATEUR` inclut `passwordHash` (Argon2id) et `actif` pour l'authentification/RBAC tout en conservant exactement les 11 tables du MLD.
 - **Stack** : **MySQL 8.0** · **Rust** (`Axum`, `SQLx`, `rust_decimal`, `Argon2id`, `JWT`) · **React 18 + TypeScript + Vite**.
-- **Base vierge prête à l'emploi** : aucune donnée métier fictive pré-remplie (uniquement les 4 départements et un compte admin initial).
+- **Base vierge prête à l'emploi** : contrairement aux données d'exemple du rapport PDF, la base démarre volontairement sans aucune donnée métier fictive (uniquement les 4 départements et un compte admin initial) pour permettre une saisie réelle immédiate.
 
 ---
 
