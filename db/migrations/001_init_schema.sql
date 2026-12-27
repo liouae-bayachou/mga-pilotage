@@ -43,8 +43,7 @@ CREATE TABLE IF NOT EXISTS COLLABORATEUR (
     CONSTRAINT fk_collab_responsable
         FOREIGN KEY (matriculeResponsable) REFERENCES COLLABORATEUR(matriculeCollab)
         ON UPDATE CASCADE ON DELETE SET NULL,
-    CONSTRAINT chk_collab_taux CHECK (tauxHoraireCout > 0),
-    CONSTRAINT chk_collab_self_resp CHECK (matriculeResponsable IS NULL OR matriculeResponsable <> matriculeCollab)
+    CONSTRAINT chk_collab_taux CHECK (tauxHoraireCout > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 3. Table CLIENT — Maître d'Ouvrage (RG1)
