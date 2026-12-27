@@ -78,8 +78,9 @@ mga-pilotage/
 │   └── 002_bootstrap.sql        # 4 départements structurels + 1 compte admin initial
 ├── backend/
 │   ├── Cargo.toml
+│   ├── Dockerfile               # Build multi-stage Rust -> image Debian minimale
 │   └── src/
-│       ├── main.rs              # Démarrage Axum, pool MySQL, CORS, bootstrap Argon2id
+│       ├── main.rs              # Démarrage Axum, pool MySQL (retry), CORS multi-origines
 │       ├── config.rs            # Lecture .env + contrôle de robustesse JWT_SECRET
 │       ├── auth.rs              # Argon2id, JWT, vérification live actif/rôle, rate limiter login
 │       ├── error.rs             # Mapping erreurs métier / MySQL -> statuts HTTP JSON
@@ -87,6 +88,8 @@ mga-pilotage/
 │       └── routes/              # auth, referentiels, projets, interventions, autorisations, facturation, summary
 ├── frontend/
 │   ├── package.json
+│   ├── Dockerfile               # Build Vite/TS -> Nginx statique + proxy /api
+│   ├── nginx.conf               # Proxy /api -> backend:8080 + fallback SPA
 │   └── src/
 │       ├── api/client.ts        # Client REST typé (routes slash-safe + déconnexion auto sur 401)
 │       ├── context/AuthContext.tsx
@@ -94,7 +97,7 @@ mga-pilotage/
 │       └── pages/               # Login, Overview, Referentiels, Projets, Interventions, Autorisations, Facturation
 ├── docs/
 │   └── Rapport_Projet_BDD_My_Group_Architecture_SARL.pdf
-├── docker-compose.yml           # MySQL 8.0 + Adminer
+├── docker-compose.yml           # Stack complète : MySQL 8 + Backend Rust + Frontend Nginx + Adminer
 ├── .env.example                 # Modèle de configuration (sans secret réel)
 └── LICENSE                      # Licence MIT
 ```
@@ -142,29 +145,41 @@ Une fois connecté, l'application suit le **cycle de vie réel d'un projet archi
 
 ---
 
-## 5. Installation & Lancement Local (Pas-à-pas)
+## 5. Installation & Lancement Rapide
 
-### Prérequis
+### Option A — Tout-en-un avec Docker (recommandé : 1 seule commande, rien à installer)
+> Idéal pour tester l'application immédiatement **sans installer Rust, Node.js ni MySQL**. Seul **Docker Desktop** est requis.
+
+```bash
+git clone https://github.com/liouae-bayachou/mga-pilotage.git
+cd mga-pilotage
+docker compose up --build
+```
+
+Une fois les conteneurs démarrés :
+- **Application web** : http://localhost:5173
+- **API Rust (Healthcheck)** : http://localhost:8080/api/health
+- **Adminer (explorateur MySQL web)** : http://localhost:8081 *(Serveur : `mysql`, Utilisateur : `mga_app`, Mot de passe : `mga_app_2026`, Base : `my_group_architecture`)*
+
+*(Pour arrêter : `Ctrl+C`, puis `docker compose down` — ou `docker compose down -v` pour repartir sur une base vierge.)*
+
+---
+
+### Option B — Lancement manuel en local (MySQL Workbench + Rust + Node.js)
+
+#### Prérequis
 - **Rust** (`rustc` + `cargo`) — https://rustup.rs ou `brew install rust`
 - **Node.js 20+** (`node` + `npm`) — https://nodejs.org ou `brew install node`
-- **MySQL 8.0+** (via **MySQL Workbench** / serveur local **ou** **Docker Desktop**)
+- **MySQL 8.0+** (ex. **MySQL Workbench**)
 
-### Étape 1 — Cloner le dépôt et préparer `.env`
+#### 1. Cloner le dépôt et préparer `.env`
 ```bash
 git clone https://github.com/liouae-bayachou/mga-pilotage.git
 cd mga-pilotage
 cp .env.example .env
 ```
 
-### Étape 2 — Initialiser la base MySQL
-
-#### Option A — Avec Docker (la plus rapide)
-```bash
-docker compose up -d
-```
-MySQL 8.0 démarre sur le port `3306` et exécute automatiquement `001_init_schema.sql` et `002_bootstrap.sql`. *(Adminer est accessible sur `http://localhost:8081`.)* Les identifiants par défaut de `.env.example` fonctionnent directement.
-
-#### Option B — Avec MySQL Workbench (serveur MySQL local)
+#### 2. Initialiser la base dans MySQL Workbench
 1. Ouvrez **MySQL Workbench** et connectez-vous à votre serveur local (`127.0.0.1:3306`).
 2. Ouvrez et exécutez [`db/migrations/001_init_schema.sql`](db/migrations/001_init_schema.sql) (*File → Open SQL Script…* puis **Execute**).
 3. Ouvrez et exécutez [`db/migrations/002_bootstrap.sql`](db/migrations/002_bootstrap.sql).
@@ -174,17 +189,17 @@ MySQL 8.0 démarre sur le port `3306` et exécute automatiquement `001_init_sche
    ```
    > **Astuce caractères spéciaux** : si votre mot de passe MySQL contient `#`, `@` ou `:`, encodez-le en URL dans `DATABASE_URL` (ex. `#` → `%23`, `@` → `%40`).
 
-### Étape 3 — Lancer le Backend Rust (Terminal 1)
+#### 3. Lancer le Backend Rust (Terminal 1)
 ```bash
 cd backend
 cargo test
 cargo run
 ```
-- `cargo test` exécute les **10 tests unitaires** (rate limiter, cycles RG3, statut multi-commissions RG8, calcul TTC/TVA/retenue, plafond RG9 et transitions RG10).
-- `cargo run` démarre l'API sur **`http://127.0.0.1:8080/api`** (vérification rapide : `GET http://127.0.0.1:8080/api/health`).
+- `cargo test` exécute les **11 tests unitaires** (rate limiter, CORS, cycles RG3, statut multi-commissions RG8, calcul TTC/TVA/retenue, plafond RG9 et transitions RG10).
+- `cargo run` démarre l'API sur **`http://127.0.0.1:8080/api`**.
 - Au premier lancement, le backend convertit automatiquement le mot de passe bootstrap en hash **Argon2id** salé.
 
-### Étape 4 — Lancer le Frontend React (Terminal 2)
+#### 4. Lancer le Frontend React (Terminal 2)
 ```bash
 cd frontend
 npm install
@@ -192,11 +207,13 @@ npm run dev
 ```
 Ouvrez **`http://localhost:5173`** dans votre navigateur.
 
-### Première connexion
+---
+
+### Première connexion (Options A & B)
 - **Email** : `admin@mygrouparchitecture.ma`
 - **Mot de passe initial** : `MgaAdmin2026!`
 
-> Vous pouvez modifier ce mot de passe immédiatement via le bouton **Mot de passe** en bas de la barre latérale (le changement est stocké en Argon2id dans votre base MySQL locale).
+> Vous pouvez modifier ce mot de passe immédiatement via le bouton **Mot de passe** en bas de la barre latérale (le changement est stocké en Argon2id dans votre base MySQL).
 
 ---
 

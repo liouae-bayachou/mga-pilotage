@@ -4,20 +4,63 @@ mod error;
 mod models;
 mod routes;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     http::{header, HeaderValue, Method},
     Router,
 };
-use sqlx::mysql::MySqlPoolOptions;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     auth::{finalize_bootstrap_passwords, AppState, LoginRateLimiter},
     config::Config,
 };
+
+async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<MySqlPool, sqlx::Error> {
+    let mut last_err = None;
+    for attempt in 1..=max_attempts {
+        match MySqlPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(database_url)
+            .await
+        {
+            Ok(pool) => return Ok(pool),
+            Err(err) => {
+                tracing::warn!(
+                    "Connexion MySQL tentative {attempt}/{max_attempts} échouée ({err}). Nouvelle tentative dans 2s..."
+                );
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    Err(last_err.expect("max_attempts >= 1"))
+}
+
+fn parse_cors_origins(raw: &str) -> Vec<HeaderValue> {
+    let parsed: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<HeaderValue>().ok())
+        .collect();
+
+    if parsed.is_empty() {
+        vec![
+            HeaderValue::from_static("http://localhost:5173"),
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+        ]
+    } else {
+        parsed
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,21 +79,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env().expect("Configuration invalide");
 
     tracing::info!("Connexion au serveur MySQL...");
-    let db = MySqlPoolOptions::new()
-        .max_connections(10)
-        .connect(&config.database_url)
-        .await?;
+    let db = connect_with_retry(&config.database_url, 15).await?;
 
     // Convertit tout compte bootstrap en hash Argon2id salé au premier démarrage
     finalize_bootstrap_passwords(&db).await?;
 
-    let cors_origin = config
-        .cors_origin
-        .parse::<HeaderValue>()
-        .unwrap_or_else(|_| HeaderValue::from_static("http://localhost:5173"));
-
+    let origins = parse_cors_origins(&config.cors_origin);
     let cors = CorsLayer::new()
-        .allow_origin(cors_origin)
+        .allow_origin(AllowOrigin::list(origins))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -78,4 +114,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_comma_separated_cors_origins() {
+        let origins = parse_cors_origins("http://localhost:5173, http://127.0.0.1:5173");
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0], "http://localhost:5173");
+        assert_eq!(origins[1], "http://127.0.0.1:5173");
+    }
 }
