@@ -4,11 +4,14 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState } from '../components/EmptyState';
-import { fmtDate, fmtMAD, fmtNumber, todayISO } from '../utils/format';
+import { fmtDate, fmtMAD, fmtNumber, nextSequentialCode, todayISO } from '../utils/format';
 import type {
   Client,
   Collaborateur,
+  Facture,
+  Intervention,
   PhaseProjet,
   Projet,
   StatutProjet,
@@ -22,6 +25,8 @@ interface ProjetsPageProps {
   clients: Client[];
   terrains: Terrain[];
   collaborateurs: Collaborateur[];
+  interventions: Intervention[];
+  factures: Facture[];
   onRefresh: () => Promise<void>;
 }
 
@@ -34,12 +39,15 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
   clients,
   terrains,
   collaborateurs,
+  interventions,
+  factures,
   onRefresh,
 }) => {
-  const { isDirection, canManageStudies } = useAuth();
+  const { isDirection, canManageStudies, canViewSalaryRates, canManageFinance } = useAuth();
   const { notify } = useToast();
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const architects = collaborateurs.filter(
     (c) => c.actif && !!c.numOrdreArchitecte?.trim(),
@@ -83,7 +91,11 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
     setEditingProjet(null);
     const year = new Date().getFullYear();
     setProjectForm({
-      codeProjet: `PRJ-${year}-${String(projets.length + 1).padStart(2, '0')}`,
+      codeProjet: nextSequentialCode(
+        `PRJ-${year}-`,
+        projets.map((p) => p.codeProjet),
+        2,
+      ),
       intituleProjet: '',
       typeProjet: 'Villa',
       dateDebut: todayISO(),
@@ -151,11 +163,13 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
     }
   };
 
-  const removeProjet = async (codeProjet: string) => {
-    if (!window.confirm(`Supprimer définitivement le projet ${codeProjet} ?`)) return;
+  const confirmDeleteProjet = async () => {
+    if (!deleteTarget) return;
+    const code = deleteTarget;
+    setDeleteTarget(null);
     try {
-      await api.deleteProjet(codeProjet);
-      notify(`Projet ${codeProjet} supprimé.`, 'success');
+      await api.deleteProjet(code);
+      notify(`Projet ${code} supprimé.`, 'success');
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Suppression refusée', 'danger');
@@ -206,6 +220,20 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
       (t?.commune.toLowerCase().includes(q) ?? false)
     );
   });
+
+  // Détails enrichis de la phase sélectionnée
+  const selectedPhaseIntervs = selectedPhase
+    ? interventions.filter((i) => i.idPhase === selectedPhase.phase.idPhase)
+    : [];
+  const selectedPhaseHours = selectedPhaseIntervs.reduce((s, i) => s + Number(i.nbHeures), 0);
+  const selectedPhaseCost = selectedPhaseIntervs.reduce((s, i) => {
+    const c = collabMap.get(i.matriculeCollab);
+    return s + Number(i.nbHeures) * Number(c?.tauxHoraireCout || 0);
+  }, 0);
+  const selectedPhaseInvoices = selectedPhase
+    ? factures.filter((f) => f.idPhase === selectedPhase.phase.idPhase)
+    : [];
+  const selectedPhaseBilledHT = selectedPhaseInvoices.reduce((s, f) => s + Number(f.montantHT), 0);
 
   return (
     <div>
@@ -330,7 +358,7 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
                     </button>
                   )}
                   {isDirection && (
-                    <button type="button" className="btn btn-danger btn-sm" onClick={() => removeProjet(p.codeProjet)}>
+                    <button type="button" className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(p.codeProjet)}>
                       <Trash2 size={13} />
                     </button>
                   )}
@@ -340,6 +368,9 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
               <div className="card-body">
                 <div className="phase-pipeline">
                   {p.phases.map((ph) => {
+                    const phHours = interventions
+                      .filter((i) => i.idPhase === ph.idPhase)
+                      .reduce((s, i) => s + Number(i.nbHeures), 0);
                     const cls =
                       ph.statutValidation === 'Validée'
                         ? 'validee'
@@ -355,7 +386,7 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
                       >
                         <strong>{ph.codePhase}</strong>
                         <span>
-                          {fmtNumber(ph.pourcentageHonoraires)}% · {fmtNumber(ph.budgetHeures)}h
+                          {fmtNumber(ph.pourcentageHonoraires)}% · {fmtNumber(phHours, 1)}/{fmtNumber(ph.budgetHeures)}h
                         </span>
                         <span style={{ fontWeight: 600, marginTop: 4 }}>{ph.statutValidation}</span>
                       </button>
@@ -512,7 +543,7 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
         </form>
       </Modal>
 
-      {/* Modal Phase (RG5) */}
+      {/* Modal Phase enrichi (RG5 + Heures + Factures) */}
       <Modal
         open={!!selectedPhase}
         title={
@@ -531,6 +562,34 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
         }
         onClose={() => setSelectedPhase(null)}
       >
+        <div className="calc-summary" style={{ marginTop: 0, marginBottom: 16 }}>
+          <div>
+            <span>Heures Imputées / Budget</span>
+            <strong
+              style={{
+                color:
+                  selectedPhase && selectedPhaseHours > Number(selectedPhase.phase.budgetHeures)
+                    ? 'var(--danger)'
+                    : 'var(--text-primary)',
+              }}
+            >
+              {fmtNumber(selectedPhaseHours, 1)} h / {fmtNumber(selectedPhase?.phase.budgetHeures ?? 0)} h
+            </strong>
+          </div>
+          <div>
+            <span>Coût Salarial Réel</span>
+            <strong>{canViewSalaryRates ? fmtMAD(selectedPhaseCost) : 'Restreint'}</strong>
+          </div>
+          <div>
+            <span>Factures Liées (RG9)</span>
+            <strong>
+              {canManageFinance
+                ? `${selectedPhaseInvoices.length} (${fmtMAD(selectedPhaseBilledHT)} HT)`
+                : 'Restreint'}
+            </strong>
+          </div>
+        </div>
+
         <form onSubmit={savePhase}>
           <div className="form-grid">
             <div className="form-group">
@@ -587,6 +646,14 @@ export const ProjetsPage: React.FC<ProjetsPageProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={!!deleteTarget}
+        title={`Supprimer le projet ${deleteTarget || ''}`}
+        message={`Confirmer la suppression définitive du projet ${deleteTarget || ''} ? (Refusée si des heures, dossiers Rokhas ou factures existent déjà.)`}
+        onConfirm={() => void confirmDeleteProjet()}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 };

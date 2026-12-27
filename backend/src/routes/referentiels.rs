@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -57,6 +59,56 @@ pub fn router() -> Router<AppState> {
             "/terrains/item",
             put(update_terrain).delete(delete_terrain),
         )
+}
+
+/// Détecte tout cycle hiérarchique dans COLLABORATEUR.matriculeResponsable (A -> B -> ... -> A)
+pub fn has_supervision_cycle(
+    parents: &HashMap<String, Option<String>>,
+    matricule: &str,
+    new_responsable: Option<&str>,
+) -> bool {
+    let mut current = match new_responsable {
+        Some(r) if !r.is_empty() => r,
+        _ => return false,
+    };
+
+    let mut visited = HashSet::new();
+    visited.insert(matricule);
+
+    loop {
+        if visited.contains(current) {
+            return true;
+        }
+        visited.insert(current);
+        match parents.get(current).and_then(|opt| opt.as_deref()) {
+            Some(next) if !next.is_empty() => current = next,
+            _ => return false,
+        }
+    }
+}
+
+async fn check_supervision_cycle_db(
+    db: &sqlx::MySqlPool,
+    matricule: &str,
+    new_responsable: Option<&str>,
+) -> AppResult<()> {
+    if new_responsable.is_none() {
+        return Ok(());
+    }
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT matriculeCollab, matriculeResponsable FROM COLLABORATEUR",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let parents: HashMap<String, Option<String>> = rows.into_iter().collect();
+    if has_supervision_cycle(&parents, matricule, new_responsable) {
+        return Err(AppError::BusinessRule(
+            "RG3 : cycle hiérarchique détecté (un collaborateur ne peut pas dépendre indirectement de lui-même)."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -155,9 +207,9 @@ async fn delete_departement(
 // ============================================================================
 async fn list_collaborateurs(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> AppResult<Json<Vec<Collaborateur>>> {
-    let rows = sqlx::query_as::<_, Collaborateur>(
+    let mut rows = sqlx::query_as::<_, Collaborateur>(
         "SELECT matriculeCollab, nomCollab, prenomCollab, fonction, categorieRole,
                 numOrdreArchitecte, tauxHoraireCout, emailPro, actif,
                 codeDept, matriculeResponsable
@@ -166,6 +218,16 @@ async fn list_collaborateurs(
     )
     .fetch_all(&state.db)
     .await?;
+
+    // RBAC lecture : masquer les taux horaires salariaux des collègues aux rôles non autorisés
+    if !auth.can_view_salary_rates() {
+        for c in &mut rows {
+            if c.matricule_collab != auth.matricule_collab {
+                c.taux_horaire_cout = None;
+            }
+        }
+    }
+
     Ok(Json(rows))
 }
 
@@ -207,12 +269,7 @@ async fn create_collaborateur(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if resp.as_deref() == Some(matricule.as_str()) {
-        return Err(AppError::BusinessRule(
-            "RG3 : un collaborateur ne peut pas être son propre responsable hiérarchique."
-                .to_string(),
-        ));
-    }
+    check_supervision_cycle_db(&state.db, &matricule, resp.as_deref()).await?;
 
     let ordre = payload
         .num_ordre_architecte
@@ -276,10 +333,11 @@ async fn update_collaborateur(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if resp.as_deref() == Some(matricule.as_str()) {
+    check_supervision_cycle_db(&state.db, &matricule, resp.as_deref()).await?;
+
+    if matricule == auth.matricule_collab && !payload.actif {
         return Err(AppError::BusinessRule(
-            "RG3 : un collaborateur ne peut pas être son propre responsable hiérarchique."
-                .to_string(),
+            "Vous ne pouvez pas désactiver votre propre compte connecté.".to_string(),
         ));
     }
 
@@ -406,9 +464,11 @@ async fn list_clients(
 
 async fn create_client(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(payload): Json<Client>,
 ) -> AppResult<(StatusCode, Json<Client>)> {
+    auth.require_referentiels_write()?;
+
     let code = payload.code_client.trim().to_uppercase();
     if code.is_empty()
         || payload.nom_raison_sociale.trim().is_empty()
@@ -454,10 +514,12 @@ async fn create_client(
 
 async fn update_client(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(code): Path<String>,
     Json(payload): Json<UpdateClientRequest>,
 ) -> AppResult<Json<Client>> {
+    auth.require_referentiels_write()?;
+
     if !VALID_CLIENT_TYPES.contains(&payload.type_client.as_str()) {
         return Err(AppError::BadRequest(format!(
             "Type de client invalide : {}",
@@ -529,9 +591,11 @@ async fn list_terrains(
 
 async fn create_terrain(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(payload): Json<Terrain>,
 ) -> AppResult<(StatusCode, Json<Terrain>)> {
+    auth.require_referentiels_write()?;
+
     let tf = payload.titre_foncier.trim().to_uppercase();
     if tf.is_empty() || payload.commune.trim().is_empty() {
         return Err(AppError::BadRequest(
@@ -570,10 +634,12 @@ async fn create_terrain(
 
 async fn update_terrain(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<TerrainQuery>,
     Json(payload): Json<UpdateTerrainRequest>,
 ) -> AppResult<Json<Terrain>> {
+    auth.require_referentiels_write()?;
+
     if payload.superficie_m2 <= Decimal::ZERO {
         return Err(AppError::BusinessRule(
             "RG2 : la superficie du terrain doit être strictement positive.".to_string(),
@@ -623,4 +689,25 @@ async fn delete_terrain(
         return Err(AppError::NotFound(format!("Terrain {tf} introuvable.")));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_direct_and_indirect_supervision_cycles() {
+        let mut parents = HashMap::new();
+        parents.insert("C1".to_string(), None);
+        parents.insert("C2".to_string(), Some("C1".to_string()));
+        parents.insert("C3".to_string(), Some("C2".to_string()));
+
+        // Direct self cycle
+        assert!(has_supervision_cycle(&parents, "C1", Some("C1")));
+        // Indirect 3-node cycle C1 -> C3 -> C2 -> C1
+        assert!(has_supervision_cycle(&parents, "C1", Some("C3")));
+        // Valid tree assignment
+        assert!(!has_supervision_cycle(&parents, "C4", Some("C3")));
+        assert!(!has_supervision_cycle(&parents, "C3", None));
+    }
 }

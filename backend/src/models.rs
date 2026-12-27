@@ -60,7 +60,7 @@ pub struct Collaborateur {
     pub num_ordre_architecte: Option<String>,
     #[sqlx(rename = "tauxHoraireCout")]
     #[serde(rename = "tauxHoraireCout")]
-    pub taux_horaire_cout: Decimal,
+    pub taux_horaire_cout: Option<Decimal>,
     #[sqlx(rename = "emailPro")]
     #[serde(rename = "emailPro")]
     pub email_pro: String,
@@ -108,7 +108,7 @@ impl From<CollaborateurAuthRow> for Collaborateur {
             fonction: r.fonction,
             categorie_role: r.categorie_role,
             num_ordre_architecte: r.num_ordre_architecte,
-            taux_horaire_cout: r.taux_horaire_cout,
+            taux_horaire_cout: Some(r.taux_horaire_cout),
             email_pro: r.email_pro,
             actif: r.actif,
             code_dept: r.code_dept,
@@ -619,6 +619,20 @@ pub struct CreateFactureRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateFactureRequest {
+    #[serde(rename = "dateEmission")]
+    pub date_emission: NaiveDate,
+    #[serde(rename = "typeFacture")]
+    pub type_facture: String,
+    #[serde(rename = "montantHT")]
+    pub montant_ht: Decimal,
+    #[serde(rename = "tauxTVA")]
+    pub taux_tva: Decimal,
+    #[serde(rename = "montantRetenue")]
+    pub montant_retenue: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CreateReglementRequest {
     #[serde(rename = "numReglement")]
     pub num_reglement: String,
@@ -688,13 +702,13 @@ pub struct TableCounts {
 pub struct OverviewResponse {
     pub counts: TableCounts,
     #[serde(rename = "portefeuilleHonorairesHT")]
-    pub portefeuille_honoraires_ht: Decimal,
+    pub portefeuille_honoraires_ht: Option<Decimal>,
     #[serde(rename = "totalFactureTTC")]
-    pub total_facture_ttc: Decimal,
+    pub total_facture_ttc: Option<Decimal>,
     #[serde(rename = "totalEncaisse")]
-    pub total_encaisse: Decimal,
+    pub total_encaisse: Option<Decimal>,
     #[serde(rename = "resteAEncaisser")]
-    pub reste_a_encaisser: Decimal,
+    pub reste_a_encaisser: Option<Decimal>,
     #[serde(rename = "totalHeuresImputees")]
     pub total_heures_imputees: Decimal,
     #[serde(rename = "interventionsEnAttente")]

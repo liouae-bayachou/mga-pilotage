@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import { Banknote, Plus, Trash2 } from 'lucide-react';
+import { Banknote, Pencil, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState } from '../components/EmptyState';
-import { fmtDate, fmtMAD, todayISO } from '../utils/format';
+import { fmtDate, fmtMAD, nextSequentialCode, todayISO } from '../utils/format';
 import type {
   Facture,
   ModePaiement,
   PhaseProjet,
   Projet,
+  StatutPaiement,
   TypeFacture,
 } from '../types/models';
 
@@ -22,6 +24,7 @@ interface FacturationPageProps {
 
 const TYPES_FACTURE: TypeFacture[] = ['Acompte', 'Situation', 'Solde'];
 const MODES_PAIEMENT: ModePaiement[] = ['Virement', 'Chèque', 'Effet', 'Espèces'];
+const STATUTS_PAIEMENT: StatutPaiement[] = ['Impayée', 'Partielle', 'Payée'];
 
 export const FacturationPage: React.FC<FacturationPageProps> = ({
   factures,
@@ -31,6 +34,14 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
   const { isDirection, canManageFinance } = useAuth();
   const { notify } = useToast();
 
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    action: () => Promise<void>;
+  } | null>(null);
+
   const allPhases: { projet: Projet; phase: PhaseProjet }[] = projets.flatMap((projet) =>
     projet.phases.map((phase) => ({ projet, phase })),
   );
@@ -38,8 +49,9 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
   const validatedPhases = allPhases.filter((x) => x.phase.statutValidation === 'Validée');
   const phaseMap = new Map(allPhases.map((x) => [x.phase.idPhase, x]));
 
-  // Facture Modal
+  // Facture Modal (création & édition facture Impayée)
   const [facModalOpen, setFacModalOpen] = useState(false);
+  const [editingFacture, setEditingFacture] = useState<Facture | null>(null);
   const [facForm, setFacForm] = useState({
     numFacture: '',
     dateEmission: todayISO(),
@@ -60,26 +72,49 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
     referenceBancaire: '',
   });
 
-  const calcDefaultHT = (phaseIdStr: string) => {
-    const info = phaseMap.get(Number(phaseIdStr));
+  const calcRemainingPhaseHT = (phaseIdStr: string) => {
+    const id = Number(phaseIdStr);
+    const info = phaseMap.get(id);
     if (!info) return '';
-    const amount =
+    const cap =
       (Number(info.projet.montantHonorairesHT) * Number(info.phase.pourcentageHonoraires)) / 100;
-    return amount.toFixed(2);
+    const billed = factures
+      .filter((f) => f.idPhase === id)
+      .reduce((s, f) => s + Number(f.montantHT), 0);
+    return Math.max(0, cap - billed).toFixed(2);
   };
 
   const openCreateFacture = () => {
+    setEditingFacture(null);
     const first = validatedPhases[0];
     const year = new Date().getFullYear();
     const idStr = first ? String(first.phase.idPhase) : '';
     setFacForm({
-      numFacture: `FAC-${year}-${String(factures.length + 1).padStart(3, '0')}`,
+      numFacture: nextSequentialCode(
+        `FAC-${year}-`,
+        factures.map((f) => f.numFacture),
+        3,
+      ),
       dateEmission: todayISO(),
       typeFacture: 'Situation',
       idPhase: idStr,
-      montantHT: idStr ? calcDefaultHT(idStr) : '',
+      montantHT: idStr ? calcRemainingPhaseHT(idStr) : '',
       tauxTVA: '20',
       montantRetenue: '0',
+    });
+    setFacModalOpen(true);
+  };
+
+  const openEditFacture = (f: Facture) => {
+    setEditingFacture(f);
+    setFacForm({
+      numFacture: f.numFacture,
+      dateEmission: f.dateEmission,
+      typeFacture: f.typeFacture,
+      idPhase: String(f.idPhase),
+      montantHT: String(f.montantHT),
+      tauxTVA: String(f.tauxTVA),
+      montantRetenue: String(f.montantRetenue),
     });
     setFacModalOpen(true);
   };
@@ -87,16 +122,27 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
   const saveFacture = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api.createFacture({
-        numFacture: facForm.numFacture,
-        dateEmission: facForm.dateEmission,
-        typeFacture: facForm.typeFacture,
-        idPhase: Number(facForm.idPhase),
-        montantHT: Number(facForm.montantHT),
-        tauxTVA: Number(facForm.tauxTVA),
-        montantRetenue: Number(facForm.montantRetenue),
-      });
-      notify(`Facture ${facForm.numFacture} émise (calcul TTC validé en Rust).`, 'success');
+      if (editingFacture) {
+        await api.updateFacture(editingFacture.numFacture, {
+          dateEmission: facForm.dateEmission,
+          typeFacture: facForm.typeFacture,
+          montantHT: Number(facForm.montantHT),
+          tauxTVA: Number(facForm.tauxTVA),
+          montantRetenue: Number(facForm.montantRetenue),
+        });
+        notify(`Facture ${editingFacture.numFacture} corrigée.`, 'success');
+      } else {
+        await api.createFacture({
+          numFacture: facForm.numFacture,
+          dateEmission: facForm.dateEmission,
+          typeFacture: facForm.typeFacture,
+          idPhase: Number(facForm.idPhase),
+          montantHT: Number(facForm.montantHT),
+          tauxTVA: Number(facForm.tauxTVA),
+          montantRetenue: Number(facForm.montantRetenue),
+        });
+        notify(`Facture ${facForm.numFacture} émise (calcul TTC validé en Rust).`, 'success');
+      }
       setFacModalOpen(false);
       await onRefresh();
     } catch (err) {
@@ -104,23 +150,24 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
     }
   };
 
-  const removeFacture = async (numFacture: string) => {
-    if (!window.confirm(`Supprimer la facture ${numFacture} ?`)) return;
-    try {
-      await api.deleteFacture(numFacture);
-      notify(`Facture ${numFacture} supprimée.`, 'success');
-      await onRefresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
-    }
+  const askDeleteFacture = (numFacture: string) => {
+    setConfirmState({
+      title: `Supprimer la facture ${numFacture}`,
+      message: `Supprimer la facture impayée ${numFacture} ? (Attention : privilégiez la modification pour préserver la numérotation fiscale.)`,
+      action: async () => {
+        await api.deleteFacture(numFacture);
+        notify(`Facture ${numFacture} supprimée.`, 'success');
+        await onRefresh();
+      },
+    });
   };
 
   const openCreateReglement = (fac: Facture) => {
     const year = new Date().getFullYear();
-    const totalRegs = factures.reduce((sum, f) => sum + f.reglements.length, 0);
+    const allRegCodes = factures.flatMap((f) => f.reglements.map((r) => r.numReglement));
     setRegTargetFac(fac);
     setRegForm({
-      numReglement: `REG-${year}-${String(totalRegs + 1).padStart(3, '0')}`,
+      numReglement: nextSequentialCode(`REG-${year}-`, allRegCodes, 3),
       dateReglement: todayISO(),
       montantRegle: String(fac.resteAEncaisser),
       modePaiement: 'Virement',
@@ -148,42 +195,95 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
     }
   };
 
-  const removeReglement = async (numReglement: string) => {
-    if (!window.confirm(`Supprimer le règlement ${numReglement} ?`)) return;
+  const askDeleteReglement = (numReglement: string) => {
+    setConfirmState({
+      title: `Supprimer le règlement ${numReglement}`,
+      message: `Supprimer le règlement ${numReglement} et resynchroniser automatiquement le statut de la facture ?`,
+      action: async () => {
+        await api.deleteReglement(numReglement);
+        notify(`Règlement ${numReglement} supprimé et statut facture resynchronisé.`, 'success');
+        await onRefresh();
+      },
+    });
+  };
+
+  const runConfirm = async () => {
+    if (!confirmState) return;
+    const fn = confirmState.action;
+    setConfirmState(null);
     try {
-      await api.deleteReglement(numReglement);
-      notify(`Règlement ${numReglement} supprimé et statut facture resynchronisé.`, 'success');
-      await onRefresh();
+      await fn();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
     }
   };
 
-  // Aperçu live (le calcul officiel est exécuté en rust_decimal côté serveur)
   const previewHT = Number(facForm.montantHT || 0);
   const previewTVA = (previewHT * Number(facForm.tauxTVA || 0)) / 100;
   const previewRet = Number(facForm.montantRetenue || 0);
   const previewTTC = Math.max(0, previewHT + previewTVA - previewRet);
 
+  const q = search.trim().toLowerCase();
+  const filtered = factures.filter((f) => {
+    if (statusFilter !== 'ALL' && f.statutPaiement !== statusFilter) return false;
+    if (!q) return true;
+    const phInfo = phaseMap.get(f.idPhase);
+    return (
+      f.numFacture.toLowerCase().includes(q) ||
+      f.typeFacture.toLowerCase().includes(q) ||
+      (phInfo ? phInfo.projet.codeProjet.toLowerCase().includes(q) : false) ||
+      (phInfo ? phInfo.projet.intituleProjet.toLowerCase().includes(q) : false) ||
+      (phInfo ? phInfo.phase.codePhase.toLowerCase().includes(q) : false)
+    );
+  });
+
   return (
     <div>
-      {canManageFinance && (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+        <div className="tabs" style={{ marginBottom: 0 }}>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={openCreateFacture}
-            disabled={validatedPhases.length === 0}
-            title={
-              validatedPhases.length === 0
-                ? 'RG9 : validez d’abord au moins une phase dans Projets & Phases'
-                : undefined
-            }
+            className={`tab-btn ${statusFilter === 'ALL' ? 'active' : ''}`}
+            onClick={() => setStatusFilter('ALL')}
           >
-            <Plus size={15} /> Émettre une Facture
+            Toutes ({factures.length})
           </button>
+          {STATUTS_PAIEMENT.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className={`tab-btn ${statusFilter === s ? 'active' : ''}`}
+              onClick={() => setStatusFilter(s)}
+            >
+              {s}
+            </button>
+          ))}
         </div>
-      )}
+
+        <div style={{ display: 'flex', gap: 10 }}>
+          <input
+            className="search-input"
+            placeholder="Filtrer n° facture, projet, phase..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {canManageFinance && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={openCreateFacture}
+              disabled={validatedPhases.length === 0}
+              title={
+                validatedPhases.length === 0
+                  ? 'RG9 : validez d’abord au moins une phase dans Projets & Phases'
+                  : undefined
+              }
+            >
+              <Plus size={15} /> Émettre une Facture
+            </button>
+          )}
+        </div>
+      </div>
 
       {validatedPhases.length === 0 && canManageFinance && (
         <div className="card" style={{ borderColor: '#FDE68A', background: 'var(--warn-bg)' }}>
@@ -200,21 +300,21 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
           <div>
             <h3 className="card-title">Factures d’Honoraires &amp; Règlements Clients (RG9 · RG10)</h3>
             <p className="card-subtitle">
-              Calcul exact en virgule fixe (Rust Decimal) · Synchronisation transactionnelle du statut de paiement
+              Calcul exact en virgule fixe (Rust Decimal) · Plafond anti sur-facturation par phase · Synchronisation transactionnelle
             </p>
           </div>
-          <span className="badge badge-navy">{factures.length} facture(s)</span>
+          <span className="badge badge-navy">{filtered.length} affichée(s)</span>
         </div>
 
         <div className="card-body no-pad">
-          {factures.length === 0 ? (
+          {filtered.length === 0 ? (
             <EmptyState
-              title="Aucune facture émise"
+              title="Aucune facture correspondante"
               description="Une fois une phase technique validée (RG5), émettez la facture correspondante (RG9) puis enregistrez les versements clients (RG10)."
               action={
                 canManageFinance && validatedPhases.length > 0 ? (
                   <button type="button" className="btn btn-primary" onClick={openCreateFacture}>
-                    <Plus size={15} /> Première Facture
+                    <Plus size={15} /> Émettre une Facture
                   </button>
                 ) : undefined
               }
@@ -236,8 +336,9 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {factures.map((f) => {
+                  {filtered.map((f) => {
                     const phInfo = phaseMap.get(f.idPhase);
+                    const isUnpaidEditable = f.reglements.length === 0 && f.statutPaiement === 'Impayée';
                     return (
                       <React.Fragment key={f.numFacture}>
                         <tr>
@@ -299,11 +400,21 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
                                   <Banknote size={13} /> Encaisser
                                 </button>
                               )}
-                              {isDirection && f.reglements.length === 0 && (
+                              {canManageFinance && isUnpaidEditable && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => openEditFacture(f)}
+                                  title="Modifier cette facture impayée"
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                              )}
+                              {isDirection && isUnpaidEditable && (
                                 <button
                                   type="button"
                                   className="btn btn-danger btn-sm"
-                                  onClick={() => removeFacture(f.numFacture)}
+                                  onClick={() => askDeleteFacture(f.numFacture)}
                                 >
                                   <Trash2 size={13} />
                                 </button>
@@ -329,7 +440,7 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
                                 <button
                                   type="button"
                                   className="btn btn-danger btn-sm"
-                                  onClick={() => removeReglement(r.numReglement)}
+                                  onClick={() => askDeleteReglement(r.numReglement)}
                                 >
                                   <Trash2 size={12} />
                                 </button>
@@ -350,8 +461,12 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
       {/* Modal Facture */}
       <Modal
         open={facModalOpen}
-        title="Émettre une Facture d’Honoraires (RG9)"
-        subtitle="Seules les phases au statut 'Validée' sont sélectionnables"
+        title={
+          editingFacture
+            ? `Corriger la Facture ${editingFacture.numFacture}`
+            : 'Émettre une Facture d’Honoraires (RG9)'
+        }
+        subtitle="Plafond contractuel de la phase vérifié automatiquement côté serveur"
         onClose={() => setFacModalOpen(false)}
       >
         <form onSubmit={saveFacture}>
@@ -362,6 +477,7 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
                 className="form-control mono"
                 value={facForm.numFacture}
                 onChange={(e) => setFacForm({ ...facForm, numFacture: e.target.value })}
+                disabled={!!editingFacture}
                 required
               />
             </div>
@@ -384,9 +500,10 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
                   setFacForm({
                     ...facForm,
                     idPhase: e.target.value,
-                    montantHT: calcDefaultHT(e.target.value),
+                    montantHT: calcRemainingPhaseHT(e.target.value),
                   })
                 }
+                disabled={!!editingFacture}
                 required
               >
                 {validatedPhases.map(({ projet, phase }) => (
@@ -464,7 +581,9 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
 
           <div className="form-actions">
             <button type="button" className="btn btn-ghost" onClick={() => setFacModalOpen(false)}>Annuler</button>
-            <button type="submit" className="btn btn-primary">Émettre la Facture</button>
+            <button type="submit" className="btn btn-primary">
+              {editingFacture ? 'Enregistrer la Correction' : 'Émettre la Facture'}
+            </button>
           </div>
         </form>
       </Modal>
@@ -542,6 +661,14 @@ export const FacturationPage: React.FC<FacturationPageProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={!!confirmState}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        onConfirm={() => void runConfirm()}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 };

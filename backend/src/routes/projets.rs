@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, put},
     Json, Router,
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
 use crate::{
     auth::{AppState, AuthUser},
@@ -22,9 +23,20 @@ const VALID_TYPES: &[&str] = &["Villa", "Immeuble", "Lotissement", "Équipement"
 const VALID_PROJECT_STATUSES: &[&str] = &["En cours", "En pause", "Livré", "Archivé"];
 const VALID_PHASE_STATUSES: &[&str] = &["En attente", "En cours", "Validée"];
 
+#[derive(Deserialize)]
+struct ProjetKeyQuery {
+    #[serde(rename = "codeProjet")]
+    code_projet: String,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/projets", get(list_projets).post(create_projet))
+        // Route query-param slash-safe (ex: PRJ/2026/01)
+        .route(
+            "/projets/item",
+            get(get_projet_q).put(update_projet_q).delete(delete_projet_q),
+        )
         .route(
             "/projets/:code",
             get(get_projet).put(update_projet).delete(delete_projet),
@@ -93,27 +105,51 @@ async fn verify_ona_architect(
     }
 }
 
-async fn list_projets(
-    State(state): State<AppState>,
-    _auth: AuthUser,
-) -> AppResult<Json<Vec<ProjetWithPhases>>> {
-    let projets = sqlx::query_as::<_, Projet>(
+async fn fetch_projet_with_phases(state: &AppState, code: &str) -> AppResult<ProjetWithPhases> {
+    let projet = sqlx::query_as::<_, Projet>(
         "SELECT codeProjet, intituleProjet, typeProjet, dateDebut, dateFinPrevue,
                 montantHonorairesHT, statutProjet, codeClient, titreFoncier, matriculeArchitecte
          FROM PROJET
-         ORDER BY dateDebut DESC, codeProjet DESC",
+         WHERE codeProjet = ?",
     )
-    .fetch_all(&state.db)
+    .bind(code)
+    .fetch_one(&state.db)
     .await?;
 
     let phases = sqlx::query_as::<_, PhaseProjet>(
         "SELECT idPhase, codePhase, ordrePhase, pourcentageHonoraires, budgetHeures,
                 statutValidation, dateValidation, codeProjet
          FROM PHASE_PROJET
-         ORDER BY codeProjet, ordrePhase ASC",
+         WHERE codeProjet = ?
+         ORDER BY ordrePhase ASC",
     )
+    .bind(code)
     .fetch_all(&state.db)
     .await?;
+
+    Ok(ProjetWithPhases { projet, phases })
+}
+
+async fn list_projets(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> AppResult<Json<Vec<ProjetWithPhases>>> {
+    let (projets, phases) = tokio::try_join!(
+        sqlx::query_as::<_, Projet>(
+            "SELECT codeProjet, intituleProjet, typeProjet, dateDebut, dateFinPrevue,
+                    montantHonorairesHT, statutProjet, codeClient, titreFoncier, matriculeArchitecte
+             FROM PROJET
+             ORDER BY dateDebut DESC, codeProjet DESC",
+        )
+        .fetch_all(&state.db),
+        sqlx::query_as::<_, PhaseProjet>(
+            "SELECT idPhase, codePhase, ordrePhase, pourcentageHonoraires, budgetHeures,
+                    statutValidation, dateValidation, codeProjet
+             FROM PHASE_PROJET
+             ORDER BY codeProjet, ordrePhase ASC",
+        )
+        .fetch_all(&state.db)
+    )?;
 
     let mut phases_by_project: HashMap<String, Vec<PhaseProjet>> = HashMap::new();
     for ph in phases {
@@ -144,28 +180,15 @@ async fn get_projet(
     _auth: AuthUser,
     Path(code): Path<String>,
 ) -> AppResult<Json<ProjetWithPhases>> {
-    let projet = sqlx::query_as::<_, Projet>(
-        "SELECT codeProjet, intituleProjet, typeProjet, dateDebut, dateFinPrevue,
-                montantHonorairesHT, statutProjet, codeClient, titreFoncier, matriculeArchitecte
-         FROM PROJET
-         WHERE codeProjet = ?",
-    )
-    .bind(&code)
-    .fetch_one(&state.db)
-    .await?;
+    Ok(Json(fetch_projet_with_phases(&state, &code).await?))
+}
 
-    let phases = sqlx::query_as::<_, PhaseProjet>(
-        "SELECT idPhase, codePhase, ordrePhase, pourcentageHonoraires, budgetHeures,
-                statutValidation, dateValidation, codeProjet
-         FROM PHASE_PROJET
-         WHERE codeProjet = ?
-         ORDER BY ordrePhase ASC",
-    )
-    .bind(&code)
-    .fetch_all(&state.db)
-    .await?;
-
-    Ok(Json(ProjetWithPhases { projet, phases }))
+async fn get_projet_q(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Query(q): Query<ProjetKeyQuery>,
+) -> AppResult<Json<ProjetWithPhases>> {
+    Ok(Json(fetch_projet_with_phases(&state, q.code_projet.trim()).await?))
 }
 
 async fn create_projet(
@@ -213,10 +236,7 @@ async fn create_projet(
         ));
     }
 
-    let pct_sum: Decimal = phases_input
-        .iter()
-        .map(|p| p.pourcentage_honoraires)
-        .sum();
+    let pct_sum: Decimal = phases_input.iter().map(|p| p.pourcentage_honoraires).sum();
     if pct_sum != Decimal::from(100) {
         return Err(AppError::BusinessRule(format!(
             "RG5 : la somme des pourcentages d'honoraires des phases doit être égale à 100% (actuellement {pct_sum}%)."
@@ -224,8 +244,6 @@ async fn create_projet(
     }
 
     let mut tx = state.db.begin().await?;
-
-    // RG4 : vérifier que le signataire est inscrit à l'ONA
     verify_ona_architect(&mut tx, payload.matricule_architecte.trim()).await?;
 
     sqlx::query(
@@ -266,15 +284,15 @@ async fn create_projet(
 
     tx.commit().await?;
 
-    let created = get_projet(State(state), auth, Path(code)).await?.0;
+    let created = fetch_projet_with_phases(&state, &code).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn update_projet(
-    State(state): State<AppState>,
+async fn update_projet_impl(
+    state: AppState,
     auth: AuthUser,
-    Path(code): Path<String>,
-    Json(payload): Json<UpdateProjetRequest>,
+    code: String,
+    payload: UpdateProjetRequest,
 ) -> AppResult<Json<ProjetWithPhases>> {
     auth.require_studies_manager()?;
 
@@ -334,19 +352,32 @@ async fn update_projet(
     }
 
     tx.commit().await?;
-    get_projet(State(state), auth, Path(code)).await
+    Ok(Json(fetch_projet_with_phases(&state, &code).await?))
 }
 
-async fn delete_projet(
+async fn update_projet(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(code): Path<String>,
-) -> AppResult<StatusCode> {
+    Json(payload): Json<UpdateProjetRequest>,
+) -> AppResult<Json<ProjetWithPhases>> {
+    update_projet_impl(state, auth, code, payload).await
+}
+
+async fn update_projet_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<ProjetKeyQuery>,
+    Json(payload): Json<UpdateProjetRequest>,
+) -> AppResult<Json<ProjetWithPhases>> {
+    update_projet_impl(state, auth, q.code_projet.trim().to_string(), payload).await
+}
+
+async fn delete_projet_impl(state: AppState, auth: AuthUser, code: String) -> AppResult<StatusCode> {
     auth.require_direction()?;
 
     let mut tx = state.db.begin().await?;
 
-    // Vérifier qu'aucune facture, intervention ou dossier Rokhas n'est rattaché avant suppression
     let has_interventions: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM INTERVENTION i
          JOIN PHASE_PROJET ph ON i.idPhase = ph.idPhase
@@ -397,7 +428,23 @@ async fn delete_projet(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Met à jour une phase en appliquant strictement l'ordre séquentiel RG5 et la protection RG9.
+async fn delete_projet(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(code): Path<String>,
+) -> AppResult<StatusCode> {
+    delete_projet_impl(state, auth, code).await
+}
+
+async fn delete_projet_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<ProjetKeyQuery>,
+) -> AppResult<StatusCode> {
+    delete_projet_impl(state, auth, q.code_projet.trim().to_string()).await
+}
+
+/// Met à jour une phase en appliquant RG5 (ordre séquentiel + somme 100%) et RG9.
 async fn update_phase(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -444,7 +491,7 @@ async fn update_phase(
     .fetch_all(&mut *tx)
     .await?;
 
-    // RG5 : garde séquentielle lors de la validation ou du passage en cours
+    // RG5 : garde séquentielle lors de la validation
     if payload.statut_validation == "Validée" {
         if let Some(unvalidated_prev) = all_phases
             .iter()
@@ -457,7 +504,7 @@ async fn update_phase(
         }
     }
 
-    // Empêcher la dé-validation si la phase est déjà facturée (RG9) ou si une phase suivante est validée (RG5)
+    // Empêcher la dé-validation si déjà facturée (RG9) ou si une phase suivante est validée (RG5)
     if current.statut_validation == "Validée" && payload.statut_validation != "Validée" {
         let billed_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM FACTURE WHERE idPhase = ?")
@@ -482,6 +529,7 @@ async fn update_phase(
         }
     }
 
+    // RG5 : préserver strictement l'invariant de somme = 100% des phases du projet
     let next_pct = payload
         .pourcentage_honoraires
         .unwrap_or(current.pourcentage_honoraires);
@@ -489,6 +537,19 @@ async fn update_phase(
         return Err(AppError::BusinessRule(
             "Le pourcentage d'honoraires d'une phase doit être compris entre 0 et 100%.".to_string(),
         ));
+    }
+    if next_pct != current.pourcentage_honoraires {
+        let other_sum: Decimal = all_phases
+            .iter()
+            .filter(|p| p.id_phase != id_phase)
+            .map(|p| p.pourcentage_honoraires)
+            .sum();
+        if other_sum + next_pct != Decimal::from(100) {
+            return Err(AppError::BusinessRule(format!(
+                "RG5 : la somme des pourcentages des phases du projet doit rester égale à 100% (actuellement {}%).",
+                other_sum + next_pct
+            )));
+        }
     }
 
     let next_date_val = if payload.statut_validation == "Validée" {
@@ -515,7 +576,6 @@ async fn update_phase(
     .execute(&mut *tx)
     .await?;
 
-    // Avancement automatique : quand une phase est validée, la suivante passe de 'En attente' à 'En cours'
     if payload.statut_validation == "Validée" {
         if let Some(next_phase) = all_phases
             .iter()

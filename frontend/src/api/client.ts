@@ -17,6 +17,12 @@ import type {
 const API_BASE = import.meta.env.VITE_API_URL || '/api';
 const TOKEN_KEY = 'mga_pilotage_jwt';
 
+let unauthorizedHandler: ((reason: string) => void) | null = null;
+
+export function setUnauthorizedHandler(handler: ((reason: string) => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -61,11 +67,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ApiError(
-      body.error || `Erreur serveur (${res.status})`,
-      res.status,
-      body.code,
-    );
+    const message = body.error || `Erreur serveur (${res.status})`;
+    if (res.status === 401 && !path.startsWith('/auth/login')) {
+      setStoredToken(null);
+      unauthorizedHandler?.(message);
+    }
+    throw new ApiError(message, res.status, body.code);
   }
 
   return body as T;
@@ -147,7 +154,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // Terrains (query param pour gérer les '/' ex: TF-48210/R)
+  // Terrains (slash-safe query param)
   listTerrains: () => request<Terrain[]>('/terrains'),
   createTerrain: (data: Omit<Terrain, 'superficieM2'> & { superficieM2: number }) =>
     request<Terrain>('/terrains', { method: 'POST', body: JSON.stringify(data) }),
@@ -165,7 +172,7 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  // Projets & Phases
+  // Projets & Phases (slash-safe query param)
   listProjets: () => request<Projet[]>('/projets'),
   createProjet: (data: {
     codeProjet: string;
@@ -193,14 +200,15 @@ export const api = {
       matriculeArchitecte: string;
     },
   ) =>
-    request<Projet>(`/projets/${encodeURIComponent(codeProjet)}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    }),
+    request<Projet>(
+      `/projets/item?codeProjet=${encodeURIComponent(codeProjet)}`,
+      { method: 'PUT', body: JSON.stringify(data) },
+    ),
   deleteProjet: (codeProjet: string) =>
-    request<void>(`/projets/${encodeURIComponent(codeProjet)}`, {
-      method: 'DELETE',
-    }),
+    request<void>(
+      `/projets/item?codeProjet=${encodeURIComponent(codeProjet)}`,
+      { method: 'DELETE' },
+    ),
   updatePhase: (
     idPhase: number,
     data: {
@@ -215,7 +223,7 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  // Interventions (RG6)
+  // Interventions (RG6 — clé composite)
   listInterventions: () => request<Intervention[]>('/interventions'),
   createIntervention: (data: {
     matriculeCollab: string;
@@ -254,7 +262,7 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  // Autorisations & Commissions (RG7–RG8)
+  // Autorisations & Commissions (RG7–RG8 — slash-safe query param)
   listDossiers: () => request<DossierAutorisation[]>('/dossiers'),
   createDossier: (data: {
     numDossierRokhas: string;
@@ -276,12 +284,15 @@ export const api = {
       matriculeSuivi: string;
     },
   ) =>
-    request<DossierAutorisation>(`/dossiers/${encodeURIComponent(num)}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    }),
+    request<DossierAutorisation>(
+      `/dossiers/item?numDossierRokhas=${encodeURIComponent(num)}`,
+      { method: 'PUT', body: JSON.stringify(data) },
+    ),
   deleteDossier: (num: string) =>
-    request<void>(`/dossiers/${encodeURIComponent(num)}`, { method: 'DELETE' }),
+    request<void>(
+      `/dossiers/item?numDossierRokhas=${encodeURIComponent(num)}`,
+      { method: 'DELETE' },
+    ),
   createAvis: (
     numDossier: string,
     data: {
@@ -293,7 +304,7 @@ export const api = {
     },
   ) =>
     request<DossierAutorisation>(
-      `/dossiers/${encodeURIComponent(numDossier)}/avis`,
+      `/dossiers/item/avis?numDossierRokhas=${encodeURIComponent(numDossier)}`,
       { method: 'POST', body: JSON.stringify(data) },
     ),
   updateAvisRelance: (
@@ -311,7 +322,7 @@ export const api = {
   deleteAvis: (idAvis: number) =>
     request<void>(`/avis/${idAvis}`, { method: 'DELETE' }),
 
-  // Facturation & Règlements (RG9–RG10)
+  // Facturation & Règlements (RG9–RG10 — slash-safe query param)
   listFactures: () => request<Facture[]>('/factures'),
   createFacture: (data: {
     numFacture: string;
@@ -326,8 +337,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  updateFacture: (
+    num: string,
+    data: {
+      dateEmission: string;
+      typeFacture: string;
+      montantHT: number;
+      tauxTVA: number;
+      montantRetenue: number;
+    },
+  ) =>
+    request<Facture>(
+      `/factures/item?numFacture=${encodeURIComponent(num)}`,
+      { method: 'PUT', body: JSON.stringify(data) },
+    ),
   deleteFacture: (num: string) =>
-    request<void>(`/factures/${encodeURIComponent(num)}`, { method: 'DELETE' }),
+    request<void>(
+      `/factures/item?numFacture=${encodeURIComponent(num)}`,
+      { method: 'DELETE' },
+    ),
   listReglements: () => request<Reglement[]>('/reglements'),
   createReglement: (data: {
     numReglement: string;
@@ -342,7 +370,8 @@ export const api = {
       body: JSON.stringify(data),
     }),
   deleteReglement: (num: string) =>
-    request<void>(`/reglements/${encodeURIComponent(num)}`, {
-      method: 'DELETE',
-    }),
+    request<void>(
+      `/reglements/item?numReglement=${encodeURIComponent(num)}`,
+      { method: 'DELETE' },
+    ),
 };

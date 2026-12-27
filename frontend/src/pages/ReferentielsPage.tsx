@@ -4,8 +4,9 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState } from '../components/EmptyState';
-import { fmtNumber } from '../utils/format';
+import { fmtNumber, nextSequentialCode } from '../utils/format';
 import type {
   CategorieRole,
   Client,
@@ -42,10 +43,17 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
   departements,
   onRefresh,
 }) => {
-  const { isDirection } = useAuth();
+  const { isDirection, canManageReferentiels, canViewSalaryRates } = useAuth();
   const { notify } = useToast();
   const [tab, setTab] = useState<RefTab>('clients');
   const [search, setSearch] = useState('');
+
+  // Confirm Dialog state
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    action: () => Promise<void>;
+  } | null>(null);
 
   // Client Modal
   const [clientModalOpen, setClientModalOpen] = useState(false);
@@ -103,7 +111,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
   const openCreateClient = () => {
     setEditingClient(null);
     setClientForm({
-      codeClient: `CLI-${String(clients.length + 1).padStart(3, '0')}`,
+      codeClient: nextSequentialCode('CLI-', clients.map((c) => c.codeClient), 3),
       nomRaisonSociale: '',
       typeClient: 'Particulier',
       iceOuCin: '',
@@ -142,15 +150,16 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
     }
   };
 
-  const removeClient = async (codeClient: string) => {
-    if (!window.confirm(`Supprimer le client ${codeClient} ?`)) return;
-    try {
-      await api.deleteClient(codeClient);
-      notify(`Client ${codeClient} supprimé.`, 'success');
-      await onRefresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
-    }
+  const askDeleteClient = (codeClient: string) => {
+    setConfirmState({
+      title: `Supprimer le client ${codeClient}`,
+      message: `Voulez-vous vraiment supprimer le client ${codeClient} ? Cette action échoue s'il est lié à un projet existant.`,
+      action: async () => {
+        await api.deleteClient(codeClient);
+        notify(`Client ${codeClient} supprimé.`, 'success');
+        await onRefresh();
+      },
+    });
   };
 
   // ---- Handlers: Terrain ----
@@ -204,22 +213,27 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
     }
   };
 
-  const removeTerrain = async (tf: string) => {
-    if (!window.confirm(`Supprimer le terrain ${tf} ?`)) return;
-    try {
-      await api.deleteTerrain(tf);
-      notify(`Terrain ${tf} supprimé.`, 'success');
-      await onRefresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
-    }
+  const askDeleteTerrain = (tf: string) => {
+    setConfirmState({
+      title: `Supprimer le terrain ${tf}`,
+      message: `Confirmer la suppression de l'assiette foncière ${tf} ?`,
+      action: async () => {
+        await api.deleteTerrain(tf);
+        notify(`Terrain ${tf} supprimé.`, 'success');
+        await onRefresh();
+      },
+    });
   };
 
   // ---- Handlers: Collaborateur ----
   const openCreateCollab = () => {
     setEditingCollab(null);
     setCollabForm({
-      matriculeCollab: `COL-${String(collaborateurs.length + 1).padStart(3, '0')}`,
+      matriculeCollab: nextSequentialCode(
+        'COL-',
+        collaborateurs.map((c) => c.matriculeCollab),
+        3,
+      ),
       nomCollab: '',
       prenomCollab: '',
       fonction: '',
@@ -244,7 +258,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
       fonction: c.fonction,
       categorieRole: c.categorieRole,
       numOrdreArchitecte: c.numOrdreArchitecte || '',
-      tauxHoraireCout: String(c.tauxHoraireCout),
+      tauxHoraireCout: c.tauxHoraireCout ?? '',
       emailPro: c.emailPro,
       password: '',
       actif: c.actif,
@@ -295,15 +309,16 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
     }
   };
 
-  const removeCollab = async (matricule: string) => {
-    if (!window.confirm(`Supprimer le collaborateur ${matricule} ?`)) return;
-    try {
-      await api.deleteCollaborateur(matricule);
-      notify(`Collaborateur ${matricule} supprimé.`, 'success');
-      await onRefresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
-    }
+  const askDeleteCollab = (matricule: string) => {
+    setConfirmState({
+      title: `Supprimer ${matricule}`,
+      message: `Supprimer définitivement le collaborateur ${matricule} ? (Préférez la désactivation s'il a déjà des heures ou projets liés.)`,
+      action: async () => {
+        await api.deleteCollaborateur(matricule);
+        notify(`Collaborateur ${matricule} supprimé.`, 'success');
+        await onRefresh();
+      },
+    });
   };
 
   // ---- Handlers: Departement ----
@@ -339,12 +354,24 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
     }
   };
 
-  const removeDept = async (code: string) => {
-    if (!window.confirm(`Supprimer le département ${code} ?`)) return;
+  const askDeleteDept = (code: string) => {
+    setConfirmState({
+      title: `Supprimer le département ${code}`,
+      message: `Confirmer la suppression du département ${code} ?`,
+      action: async () => {
+        await api.deleteDepartement(code);
+        notify(`Département ${code} supprimé.`, 'success');
+        await onRefresh();
+      },
+    });
+  };
+
+  const runConfirm = async () => {
+    if (!confirmState) return;
+    const fn = confirmState.action;
+    setConfirmState(null);
     try {
-      await api.deleteDepartement(code);
-      notify(`Département ${code} supprimé.`, 'success');
-      await onRefresh();
+      await fn();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
     }
@@ -400,12 +427,12 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          {tab === 'clients' && (
+          {tab === 'clients' && canManageReferentiels && (
             <button type="button" className="btn btn-primary" onClick={openCreateClient}>
               <Plus size={15} /> Nouveau Client
             </button>
           )}
-          {tab === 'terrains' && (
+          {tab === 'terrains' && canManageReferentiels && (
             <button type="button" className="btn btn-primary" onClick={openCreateTerrain}>
               <Plus size={15} /> Nouveau Terrain
             </button>
@@ -432,9 +459,11 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                 title="Aucun Maître d’Ouvrage enregistré"
                 description="Commencez par ajouter un client (particulier, promoteur ou organisme public) pour pouvoir créer vos projets (RG1)."
                 action={
-                  <button type="button" className="btn btn-primary" onClick={openCreateClient}>
-                    <Plus size={15} /> Ajouter un Client
-                  </button>
+                  canManageReferentiels ? (
+                    <button type="button" className="btn btn-primary" onClick={openCreateClient}>
+                      <Plus size={15} /> Ajouter un Client
+                    </button>
+                  ) : undefined
                 }
               />
             ) : (
@@ -448,7 +477,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                       <th>ICE / CIN</th>
                       <th>Téléphone</th>
                       <th>Adresse</th>
-                      <th className="text-right">Actions</th>
+                      {canManageReferentiels && <th className="text-right">Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -460,18 +489,20 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                         <td className="mono">{c.iceOuCin}</td>
                         <td>{c.telephone}</td>
                         <td>{c.adresseClient}</td>
-                        <td>
-                          <div className="actions-row">
-                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditClient(c)}>
-                              <Pencil size={13} />
-                            </button>
-                            {isDirection && (
-                              <button type="button" className="btn btn-danger btn-sm" onClick={() => removeClient(c.codeClient)}>
-                                <Trash2 size={13} />
+                        {canManageReferentiels && (
+                          <td>
+                            <div className="actions-row">
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditClient(c)}>
+                                <Pencil size={13} />
                               </button>
-                            )}
-                          </div>
-                        </td>
+                              {isDirection && (
+                                <button type="button" className="btn btn-danger btn-sm" onClick={() => askDeleteClient(c.codeClient)}>
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -491,9 +522,11 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                 title="Aucune assiette foncière enregistrée"
                 description="Ajoutez un Titre Foncier ou une réquisition (RG2) avant de rattacher un projet."
                 action={
-                  <button type="button" className="btn btn-primary" onClick={openCreateTerrain}>
-                    <Plus size={15} /> Ajouter un Terrain
-                  </button>
+                  canManageReferentiels ? (
+                    <button type="button" className="btn btn-primary" onClick={openCreateTerrain}>
+                      <Plus size={15} /> Ajouter un Terrain
+                    </button>
+                  ) : undefined
                 }
               />
             ) : (
@@ -506,7 +539,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                       <th>Zone Urbanistique</th>
                       <th className="text-right">Superficie (m²)</th>
                       <th>Adresse</th>
-                      <th className="text-right">Actions</th>
+                      {canManageReferentiels && <th className="text-right">Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -517,18 +550,20 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                         <td><span className="badge badge-accent">{t.zoneUrbanistique}</span></td>
                         <td className="text-right num">{fmtNumber(t.superficieM2, 2)} m²</td>
                         <td>{t.adresseTerrain}</td>
-                        <td>
-                          <div className="actions-row">
-                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditTerrain(t)}>
-                              <Pencil size={13} />
-                            </button>
-                            {isDirection && (
-                              <button type="button" className="btn btn-danger btn-sm" onClick={() => removeTerrain(t.titreFoncier)}>
-                                <Trash2 size={13} />
+                        {canManageReferentiels && (
+                          <td>
+                            <div className="actions-row">
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditTerrain(t)}>
+                                <Pencil size={13} />
                               </button>
-                            )}
-                          </div>
-                        </td>
+                              {isDirection && (
+                                <button type="button" className="btn btn-danger btn-sm" onClick={() => askDeleteTerrain(t.titreFoncier)}>
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -552,7 +587,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                     <th>Fonction &amp; Rôle</th>
                     <th>Pôle</th>
                     <th>N° Ordre (ONA)</th>
-                    <th className="text-right">Taux (MAD/h)</th>
+                    {canViewSalaryRates && <th className="text-right">Taux (MAD/h)</th>}
                     <th>Statut</th>
                     {isDirection && <th className="text-right">Actions</th>}
                   </tr>
@@ -577,7 +612,11 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                           <span style={{ color: 'var(--text-muted)' }}>—</span>
                         )}
                       </td>
-                      <td className="text-right num">{fmtNumber(c.tauxHoraireCout, 2)}</td>
+                      {canViewSalaryRates && (
+                        <td className="text-right num">
+                          {c.tauxHoraireCout !== null ? fmtNumber(c.tauxHoraireCout, 2) : '—'}
+                        </td>
+                      )}
                       <td>
                         <span className={`badge ${c.actif ? 'badge-success' : 'badge-danger'}`}>
                           {c.actif ? 'Actif' : 'Inactif'}
@@ -589,7 +628,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                             <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditCollab(c)}>
                               <Pencil size={13} />
                             </button>
-                            <button type="button" className="btn btn-danger btn-sm" onClick={() => removeCollab(c.matriculeCollab)}>
+                            <button type="button" className="btn btn-danger btn-sm" onClick={() => askDeleteCollab(c.matriculeCollab)}>
                               <Trash2 size={13} />
                             </button>
                           </div>
@@ -630,7 +669,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                             <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditDept(d)}>
                               <Pencil size={13} />
                             </button>
-                            <button type="button" className="btn btn-danger btn-sm" onClick={() => removeDept(d.codeDept)}>
+                            <button type="button" className="btn btn-danger btn-sm" onClick={() => askDeleteDept(d.codeDept)}>
                               <Trash2 size={13} />
                             </button>
                           </div>
@@ -793,7 +832,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
       <Modal
         open={collabModalOpen}
         title={editingCollab ? `Modifier ${editingCollab.matriculeCollab}` : 'Nouveau Collaborateur (RG3 / RG4)'}
-        subtitle="Rattachement à un département, hiérarchie et numéro ONA si architecte signataire"
+        subtitle="Rattachement à un département, hiérarchie anti-cycle et numéro ONA si architecte signataire"
         onClose={() => setCollabModalOpen(false)}
       >
         <form onSubmit={saveCollab}>
@@ -929,7 +968,7 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
                   onChange={(e) => setCollabForm({ ...collabForm, actif: e.target.value === 'true' })}
                 >
                   <option value="true">Actif</option>
-                  <option value="false">Désactivé</option>
+                  <option value="false">Désactivé (révocation immédiate)</option>
                 </select>
               </div>
             )}
@@ -984,6 +1023,14 @@ export const ReferentielsPage: React.FC<ReferentielsPageProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={!!confirmState}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        onConfirm={() => void runConfirm()}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 };

@@ -47,7 +47,7 @@ export interface Collaborateur {
   fonction: string;
   categorieRole: CategorieRole;
   numOrdreArchitecte: string | null;
-  tauxHoraireCout: string;
+  tauxHoraireCout: string | null;
   emailPro: string;
   actif: boolean;
   codeDept: string;
@@ -166,10 +166,10 @@ export interface TableCounts {
 
 export interface OverviewResponse {
   counts: TableCounts;
-  portefeuilleHonorairesHT: string;
-  totalFactureTTC: string;
-  totalEncaisse: string;
-  resteAEncaisser: string;
+  portefeuilleHonorairesHT: string | null;
+  totalFactureTTC: string | null;
+  totalEncaisse: string | null;
+  resteAEncaisser: string | null;
   totalHeuresImputees: string;
   interventionsEnAttente: number;
   phasesValideesNonFacturees: number;

@@ -15,7 +15,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
-    auth::{finalize_bootstrap_passwords, AppState},
+    auth::{finalize_bootstrap_passwords, AppState, LoginRateLimiter},
     config::Config,
 };
 
@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         db,
         config: Arc::new(config),
+        login_limiter: LoginRateLimiter::new(10, 300),
     };
 
     let app = Router::new()

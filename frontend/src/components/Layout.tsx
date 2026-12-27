@@ -42,7 +42,7 @@ export const Layout: React.FC<LayoutProps> = ({
   overview,
   children,
 }) => {
-  const { user, logout } = useAuth();
+  const { user, logout, canManageFinance } = useAuth();
   const { notify } = useToast();
   const [pwdOpen, setPwdOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -134,15 +134,17 @@ export const Layout: React.FC<LayoutProps> = ({
             )}
           </button>
 
-          <button
-            type="button"
-            className={`nav-item ${active === 'facturation' ? 'active' : ''}`}
-            onClick={() => onNavigate('facturation')}
-          >
-            <CreditCard size={17} />
-            <span>Facturation &amp; Règlements</span>
-            {overview && <span className="nav-pill">{overview.counts.FACTURE}</span>}
-          </button>
+          {canManageFinance && (
+            <button
+              type="button"
+              className={`nav-item ${active === 'facturation' ? 'active' : ''}`}
+              onClick={() => onNavigate('facturation')}
+            >
+              <CreditCard size={17} />
+              <span>Facturation &amp; Règlements</span>
+              {overview && <span className="nav-pill">{overview.counts.FACTURE}</span>}
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-footer">

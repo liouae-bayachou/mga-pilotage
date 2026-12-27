@@ -26,6 +26,9 @@ pub enum AppError {
     #[error("Règle de gestion violée : {0}")]
     BusinessRule(String),
 
+    #[error("Trop de tentatives : {0}")]
+    TooManyRequests(String),
+
     #[error("Erreur base de données : {0}")]
     Database(#[from] sqlx::Error),
 
@@ -49,6 +52,9 @@ impl IntoResponse for AppError {
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg),
             AppError::BusinessRule(msg) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "BUSINESS_RULE", msg)
+            }
+            AppError::TooManyRequests(msg) => {
+                (StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_REQUESTS", msg)
             }
             AppError::Database(err) => map_sqlx_error(err),
             AppError::Internal(msg) => {
@@ -83,7 +89,6 @@ fn map_sqlx_error(err: sqlx::Error) -> (StatusCode, &'static str, String) {
             let sql_code = db_err.code().unwrap_or_default();
             let raw_msg = db_err.message();
 
-            // Trigger personnalisé RG4 (SQLSTATE 45000)
             if sql_code == "45000" {
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -92,7 +97,6 @@ fn map_sqlx_error(err: sqlx::Error) -> (StatusCode, &'static str, String) {
                 );
             }
 
-            // Duplicate entry (MySQL 1062 / SQLSTATE 23000)
             if db_err.is_unique_violation() || raw_msg.contains("Duplicate entry") {
                 return (
                     StatusCode::CONFLICT,
@@ -101,7 +105,6 @@ fn map_sqlx_error(err: sqlx::Error) -> (StatusCode, &'static str, String) {
                 );
             }
 
-            // Foreign key constraint violation (MySQL 1451 delete restricted / 1452 missing parent)
             if db_err.is_foreign_key_violation() {
                 if raw_msg.contains("Cannot delete or update a parent row") {
                     return (
@@ -118,7 +121,6 @@ fn map_sqlx_error(err: sqlx::Error) -> (StatusCode, &'static str, String) {
                 );
             }
 
-            // CHECK constraint violation (MySQL 3819)
             if db_err.is_check_violation() || raw_msg.contains("Check constraint") {
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,

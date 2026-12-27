@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState } from '../components/EmptyState';
 import { fmtDate, fmtNumber, todayISO } from '../utils/format';
 import type { Collaborateur, Intervention, PhaseProjet, Projet } from '../types/models';
@@ -15,6 +16,8 @@ interface InterventionsPageProps {
   onRefresh: () => Promise<void>;
 }
 
+type ValidationFilter = 'ALL' | 'PENDING' | 'VALIDATED';
+
 export const InterventionsPage: React.FC<InterventionsPageProps> = ({
   interventions,
   projets,
@@ -23,6 +26,10 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
 }) => {
   const { user, isDirection, canManageStudies } = useAuth();
   const { notify } = useToast();
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<ValidationFilter>('ALL');
+  const [deleteTarget, setDeleteTarget] = useState<Intervention | null>(null);
 
   const allPhases: { projet: Projet; phase: PhaseProjet }[] = projets.flatMap((projet) =>
     projet.phases.map((phase) => ({ projet, phase })),
@@ -119,13 +126,15 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
     }
   };
 
-  const remove = async (item: Intervention) => {
-    if (!window.confirm('Supprimer cette imputation horaire ?')) return;
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleteTarget(null);
     try {
       await api.deleteIntervention({
-        matriculeCollab: item.matriculeCollab,
-        idPhase: item.idPhase,
-        dateIntervention: item.dateIntervention,
+        matriculeCollab: target.matriculeCollab,
+        idPhase: target.idPhase,
+        dateIntervention: target.dateIntervention,
       });
       notify('Imputation supprimée.', 'success');
       await onRefresh();
@@ -134,18 +143,56 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
     }
   };
 
+  const q = search.trim().toLowerCase();
+  const filtered = interventions.filter((i) => {
+    if (statusFilter === 'PENDING' && i.validationChefAgence) return false;
+    if (statusFilter === 'VALIDATED' && !i.validationChefAgence) return false;
+    if (!q) return true;
+    const col = collabMap.get(i.matriculeCollab);
+    const phInfo = phaseMap.get(i.idPhase);
+    return (
+      i.natureTache.toLowerCase().includes(q) ||
+      i.matriculeCollab.toLowerCase().includes(q) ||
+      (col ? `${col.prenomCollab} ${col.nomCollab}`.toLowerCase().includes(q) : false) ||
+      (phInfo ? phInfo.projet.codeProjet.toLowerCase().includes(q) : false) ||
+      (phInfo ? phInfo.phase.codePhase.toLowerCase().includes(q) : false)
+    );
+  });
+
+  const pendingCount = interventions.filter((i) => !i.validationChefAgence).length;
+
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={openCreate}
-          disabled={allPhases.length === 0}
-          title={allPhases.length === 0 ? 'Créez d’abord un projet et ses phases' : undefined}
-        >
-          <Plus size={15} /> Imputer des Heures
-        </button>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+        <div className="tabs" style={{ marginBottom: 0 }}>
+          <button type="button" className={`tab-btn ${statusFilter === 'ALL' ? 'active' : ''}`} onClick={() => setStatusFilter('ALL')}>
+            Toutes ({interventions.length})
+          </button>
+          <button type="button" className={`tab-btn ${statusFilter === 'PENDING' ? 'active' : ''}`} onClick={() => setStatusFilter('PENDING')}>
+            En attente ({pendingCount})
+          </button>
+          <button type="button" className={`tab-btn ${statusFilter === 'VALIDATED' ? 'active' : ''}`} onClick={() => setStatusFilter('VALIDATED')}>
+            Validées ({interventions.length - pendingCount})
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10 }}>
+          <input
+            className="search-input"
+            placeholder="Filtrer collaborateur, projet, tâche..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={openCreate}
+            disabled={allPhases.length === 0}
+            title={allPhases.length === 0 ? 'Créez d’abord un projet et ses phases' : undefined}
+          >
+            <Plus size={15} /> Imputer des Heures
+          </button>
+        </div>
       </div>
 
       <div className="card">
@@ -156,18 +203,18 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
               Clé primaire composite (#matriculeCollab, #idPhase, dateIntervention) · Validation Chef d&apos;Agence
             </p>
           </div>
-          <span className="badge badge-navy">{interventions.length} saisie(s)</span>
+          <span className="badge badge-navy">{filtered.length} affichée(s)</span>
         </div>
 
         <div className="card-body no-pad">
-          {interventions.length === 0 ? (
+          {filtered.length === 0 ? (
             <EmptyState
-              title="Aucune imputation horaire enregistrée"
+              title="Aucune imputation horaire correspondante"
               description="Saisissez les heures passées par collaborateur sur chaque phase de projet pour suivre le temps réel et la validation Chef d’Agence (RG6)."
               action={
                 allPhases.length > 0 ? (
                   <button type="button" className="btn btn-primary" onClick={openCreate}>
-                    <Plus size={15} /> Première Imputation
+                    <Plus size={15} /> Imputer des Heures
                   </button>
                 ) : undefined
               }
@@ -187,7 +234,7 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {interventions.map((i) => {
+                  {filtered.map((i) => {
                     const col = collabMap.get(i.matriculeCollab);
                     const phInfo = phaseMap.get(i.idPhase);
                     const rowKey = `${i.matriculeCollab}-${i.idPhase}-${i.dateIntervention}`;
@@ -258,7 +305,7 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
                               <button
                                 type="button"
                                 className="btn btn-danger btn-sm"
-                                onClick={() => remove(i)}
+                                onClick={() => setDeleteTarget(i)}
                               >
                                 <Trash2 size={13} />
                               </button>
@@ -355,6 +402,18 @@ export const InterventionsPage: React.FC<InterventionsPageProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={!!deleteTarget}
+        title="Supprimer l’imputation horaire"
+        message={
+          deleteTarget
+            ? `Confirmer la suppression de l'imputation du ${fmtDate(deleteTarget.dateIntervention)} (${fmtNumber(deleteTarget.nbHeures, 2)} h) ?`
+            : ''
+        }
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 };

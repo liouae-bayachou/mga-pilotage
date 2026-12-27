@@ -11,6 +11,7 @@ interface OverviewPageProps {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({ overview, onNavigate }) => {
   const counts = overview?.counts;
+  const hasFinanceAccess = overview?.portefeuilleHonorairesHT !== null && overview?.portefeuilleHonorairesHT !== undefined;
 
   const steps: {
     label: string;
@@ -80,16 +81,21 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ overview, onNavigate
       <div className="kpi-grid">
         <div className="kpi-card accent">
           <div className="kpi-label">Portefeuille Honoraires HT</div>
-          <div className="kpi-value">{fmtMAD(overview?.portefeuilleHonorairesHT ?? 0)}</div>
+          <div className="kpi-value">
+            {hasFinanceAccess ? fmtMAD(overview?.portefeuilleHonorairesHT) : 'Accès restreint'}
+          </div>
           <div className="kpi-foot">{counts?.PROJET ?? 0} projet(s) en base</div>
         </div>
 
         <div className="kpi-card success">
           <div className="kpi-label">Trésorerie Encaissée</div>
-          <div className="kpi-value">{fmtMAD(overview?.totalEncaisse ?? 0)}</div>
+          <div className="kpi-value">
+            {hasFinanceAccess ? fmtMAD(overview?.totalEncaisse) : 'Accès restreint'}
+          </div>
           <div className="kpi-foot">
-            Facturé TTC : {fmtMAD(overview?.totalFactureTTC ?? 0)} · Reste :{' '}
-            {fmtMAD(overview?.resteAEncaisser ?? 0)}
+            {hasFinanceAccess
+              ? `Facturé TTC : ${fmtMAD(overview?.totalFactureTTC)} · Reste : ${fmtMAD(overview?.resteAEncaisser)}`
+              : 'Réservé aux pôles Direction & Finance'}
           </div>
         </div>
 
@@ -116,7 +122,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ overview, onNavigate
             <div>
               <h3 className="card-title">Démarrage &amp; Saisie des Données Réelles</h3>
               <p className="card-subtitle">
-                Base MySQL vierge prête à recevoir vos vrais clients, terrains et projets
+                Base MySQL prête à recevoir vos vrais clients, terrains et projets
               </p>
             </div>
           </div>

@@ -1,4 +1,5 @@
-export function fmtMAD(value: string | number): string {
+export function fmtMAD(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '—';
   const num = Number(value || 0);
   return `${new Intl.NumberFormat('fr-MA', {
     minimumFractionDigits: 2,
@@ -6,7 +7,8 @@ export function fmtMAD(value: string | number): string {
   }).format(num)} MAD`;
 }
 
-export function fmtNumber(value: string | number, decimals = 0): string {
+export function fmtNumber(value: string | number | null | undefined, decimals = 0): string {
+  if (value === null || value === undefined) return '—';
   const num = Number(value || 0);
   return new Intl.NumberFormat('fr-MA', {
     minimumFractionDigits: decimals,
@@ -23,4 +25,26 @@ export function fmtDate(iso: string | null | undefined): string {
 
 export function todayISO(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * Génère le prochain code séquentiel sans collision après suppressions
+ * (prend max(suffixe numérique existant) + 1 au lieu de array.length + 1).
+ */
+export function nextSequentialCode(
+  prefix: string,
+  existingCodes: string[],
+  padLength = 3,
+): string {
+  let maxNum = 0;
+  for (const code of existingCodes) {
+    if (code.toUpperCase().startsWith(prefix.toUpperCase())) {
+      const rest = code.slice(prefix.length);
+      const parsed = Number.parseInt(rest, 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  return `${prefix}${String(maxNum + 1).padStart(padLength, '0')}`;
 }

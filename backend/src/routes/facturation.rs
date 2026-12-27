@@ -1,29 +1,49 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::{delete, get, put},
     Json, Router,
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
 use crate::{
     auth::{AppState, AuthUser},
     error::{AppError, AppResult},
     models::{
         CreateFactureRequest, CreateReglementRequest, Facture, FactureWithReglements, Reglement,
+        UpdateFactureRequest,
     },
 };
 
 const VALID_TYPES_FACTURE: &[&str] = &["Acompte", "Situation", "Solde"];
 const VALID_MODES_PAIEMENT: &[&str] = &["Virement", "Chèque", "Effet", "Espèces"];
 
+#[derive(Deserialize)]
+struct FactureKeyQuery {
+    #[serde(rename = "numFacture")]
+    num_facture: String,
+}
+
+#[derive(Deserialize)]
+struct ReglementKeyQuery {
+    #[serde(rename = "numReglement")]
+    num_reglement: String,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/factures", get(list_factures).post(create_facture))
+        // Routes query-param slash-safe (ex: FAC/2026/001)
+        .route(
+            "/factures/item",
+            put(update_facture_q).delete(delete_facture_q),
+        )
         .route("/factures/:num", delete(delete_facture))
         .route("/reglements", get(list_reglements).post(create_reglement))
+        .route("/reglements/item", delete(delete_reglement_q))
         .route("/reglements/:num", delete(delete_reglement))
 }
 
@@ -70,6 +90,11 @@ pub fn compute_payment_status(montant_ttc: Decimal, total_paid: Decimal) -> &'st
     }
 }
 
+/// Calcule le plafond contractuel HT d'une phase : arrondi(honorairesProjetHT * %phase / 100, 2)
+pub fn compute_phase_cap_ht(project_ht: Decimal, phase_pct: Decimal) -> Decimal {
+    ((project_ht * phase_pct) / Decimal::from(100)).round_dp(2)
+}
+
 async fn sync_facture_status(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     num_facture: &str,
@@ -94,24 +119,26 @@ async fn sync_facture_status(
 
 async fn list_factures(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> AppResult<Json<Vec<FactureWithReglements>>> {
-    let factures = sqlx::query_as::<_, Facture>(
-        "SELECT numFacture, dateEmission, typeFacture, montantHT, tauxTVA,
-                montantRetenue, montantTTC, statutPaiement, idPhase
-         FROM FACTURE
-         ORDER BY dateEmission DESC, numFacture DESC",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    // RBAC lecture : données financières réservées au pôle Admin/Finance et à la Direction
+    auth.require_finance()?;
 
-    let reglements = sqlx::query_as::<_, Reglement>(
-        "SELECT numReglement, dateReglement, montantRegle, modePaiement, referenceBancaire, numFacture
-         FROM REGLEMENT
-         ORDER BY dateReglement DESC, numReglement DESC",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let (factures, reglements) = tokio::try_join!(
+        sqlx::query_as::<_, Facture>(
+            "SELECT numFacture, dateEmission, typeFacture, montantHT, tauxTVA,
+                    montantRetenue, montantTTC, statutPaiement, idPhase
+             FROM FACTURE
+             ORDER BY dateEmission DESC, numFacture DESC",
+        )
+        .fetch_all(&state.db),
+        sqlx::query_as::<_, Reglement>(
+            "SELECT numReglement, dateReglement, montantRegle, modePaiement, referenceBancaire, numFacture
+             FROM REGLEMENT
+             ORDER BY dateReglement DESC, numReglement DESC",
+        )
+        .fetch_all(&state.db)
+    )?;
 
     let mut reg_by_fac: HashMap<String, Vec<Reglement>> = HashMap::new();
     for r in reglements {
@@ -166,15 +193,21 @@ async fn create_facture(
         payload.montant_retenue,
     )?;
 
-    // RG9 strict : la phase architecturale doit exister ET être Validée avant facturation
-    let phase_status: Option<(String, String)> = sqlx::query_as(
-        "SELECT codePhase, statutValidation FROM PHASE_PROJET WHERE idPhase = ?",
+    let mut tx = state.db.begin().await?;
+
+    // Verrouiller la phase pour éviter la sur-facturation concurrente (RG9)
+    let phase_info: Option<(String, String, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT ph.codePhase, ph.statutValidation, ph.pourcentageHonoraires, p.montantHonorairesHT
+         FROM PHASE_PROJET ph
+         JOIN PROJET p ON ph.codeProjet = p.codeProjet
+         WHERE ph.idPhase = ?
+         FOR UPDATE",
     )
     .bind(payload.id_phase)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    let (code_phase, statut_validation) = phase_status.ok_or_else(|| {
+    let (code_phase, statut_validation, phase_pct, project_ht) = phase_info.ok_or_else(|| {
         AppError::BusinessRule(format!(
             "RG9 : phase technique #{} introuvable.",
             payload.id_phase
@@ -184,6 +217,22 @@ async fn create_facture(
     if statut_validation != "Validée" {
         return Err(AppError::BusinessRule(format!(
             "RG9 : impossible d'émettre une facture sur la phase {code_phase} tant qu'elle n'est pas au statut 'Validée' (actuellement '{statut_validation}')."
+        )));
+    }
+
+    let already_billed_ht: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(montantHT), 0.00) FROM FACTURE WHERE idPhase = ?",
+    )
+    .bind(payload.id_phase)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let cap_ht = compute_phase_cap_ht(project_ht, phase_pct);
+    if already_billed_ht + payload.montant_ht > cap_ht {
+        let remaining_ht = (cap_ht - already_billed_ht).max(Decimal::ZERO);
+        return Err(AppError::BusinessRule(format!(
+            "RG9 (anti sur-facturation) : le montant HT saisi ({} MAD) dépasse le solde facturable de la phase {code_phase} ({remaining_ht} MAD HT sur un plafond contractuel de {cap_ht} MAD HT).",
+            payload.montant_ht
         )));
     }
 
@@ -201,8 +250,10 @@ async fn create_facture(
     .bind(payload.montant_retenue)
     .bind(montant_ttc)
     .bind(payload.id_phase)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     let created = Facture {
         num_facture: num,
@@ -227,11 +278,121 @@ async fn create_facture(
     ))
 }
 
-async fn delete_facture(
+/// Permet à la Finance / Direction de corriger une facture encore 'Impayée' (0 règlement)
+/// sans devoir la supprimer et casser la séquence fiscale.
+async fn update_facture_q(
     State(state): State<AppState>,
     auth: AuthUser,
-    Path(num): Path<String>,
-) -> AppResult<StatusCode> {
+    Query(q): Query<FactureKeyQuery>,
+    Json(payload): Json<UpdateFactureRequest>,
+) -> AppResult<Json<FactureWithReglements>> {
+    auth.require_finance()?;
+
+    if !VALID_TYPES_FACTURE.contains(&payload.type_facture.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "Type de facture invalide : {}",
+            payload.type_facture
+        )));
+    }
+
+    let montant_ttc = compute_montant_ttc(
+        payload.montant_ht,
+        payload.taux_tva,
+        payload.montant_retenue,
+    )?;
+
+    let num = q.num_facture.trim();
+    let mut tx = state.db.begin().await?;
+
+    let existing = sqlx::query_as::<_, Facture>(
+        "SELECT numFacture, dateEmission, typeFacture, montantHT, tauxTVA,
+                montantRetenue, montantTTC, statutPaiement, idPhase
+         FROM FACTURE
+         WHERE numFacture = ?
+         FOR UPDATE",
+    )
+    .bind(num)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Facture {num} introuvable.")))?;
+
+    let reg_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM REGLEMENT WHERE numFacture = ?")
+            .bind(num)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    if reg_count > 0 || existing.statut_paiement != "Impayée" {
+        return Err(AppError::BusinessRule(
+            "Modification impossible : une facture ayant déjà reçu un règlement ne peut plus être modifiée."
+                .to_string(),
+        ));
+    }
+
+    let (code_phase, phase_pct, project_ht): (String, Decimal, Decimal) = sqlx::query_as(
+        "SELECT ph.codePhase, ph.pourcentageHonoraires, p.montantHonorairesHT
+         FROM PHASE_PROJET ph
+         JOIN PROJET p ON ph.codeProjet = p.codeProjet
+         WHERE ph.idPhase = ?",
+    )
+    .bind(existing.id_phase)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let other_billed_ht: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(montantHT), 0.00) FROM FACTURE WHERE idPhase = ? AND numFacture <> ?",
+    )
+    .bind(existing.id_phase)
+    .bind(num)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let cap_ht = compute_phase_cap_ht(project_ht, phase_pct);
+    if other_billed_ht + payload.montant_ht > cap_ht {
+        let max_allowed = (cap_ht - other_billed_ht).max(Decimal::ZERO);
+        return Err(AppError::BusinessRule(format!(
+            "RG9 : le montant HT ({} MAD) dépasse le plafond restant de la phase {code_phase} ({max_allowed} MAD HT).",
+            payload.montant_ht
+        )));
+    }
+
+    sqlx::query(
+        "UPDATE FACTURE
+         SET dateEmission = ?, typeFacture = ?, montantHT = ?, tauxTVA = ?,
+             montantRetenue = ?, montantTTC = ?
+         WHERE numFacture = ?",
+    )
+    .bind(payload.date_emission)
+    .bind(&payload.type_facture)
+    .bind(payload.montant_ht)
+    .bind(payload.taux_tva)
+    .bind(payload.montant_retenue)
+    .bind(montant_ttc)
+    .bind(num)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Json(FactureWithReglements {
+        facture: Facture {
+            num_facture: existing.num_facture,
+            date_emission: payload.date_emission,
+            type_facture: payload.type_facture,
+            montant_ht: payload.montant_ht,
+            taux_tva: payload.taux_tva,
+            montant_retenue: payload.montant_retenue,
+            montant_ttc,
+            statut_paiement: "Impayée".to_string(),
+            id_phase: existing.id_phase,
+        },
+        montant_encaisse: Decimal::ZERO,
+        reste_a_encaisser: montant_ttc,
+        reglements: Vec::new(),
+    }))
+}
+
+async fn delete_facture_impl(state: AppState, auth: AuthUser, num: String) -> AppResult<StatusCode> {
     auth.require_direction()?;
 
     let reg_count: i64 =
@@ -258,10 +419,28 @@ async fn delete_facture(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_facture(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(num): Path<String>,
+) -> AppResult<StatusCode> {
+    delete_facture_impl(state, auth, num).await
+}
+
+async fn delete_facture_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<FactureKeyQuery>,
+) -> AppResult<StatusCode> {
+    delete_facture_impl(state, auth, q.num_facture.trim().to_string()).await
+}
+
 async fn list_reglements(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> AppResult<Json<Vec<Reglement>>> {
+    auth.require_finance()?;
+
     let rows = sqlx::query_as::<_, Reglement>(
         "SELECT numReglement, dateReglement, montantRegle, modePaiement, referenceBancaire, numFacture
          FROM REGLEMENT
@@ -301,7 +480,6 @@ async fn create_reglement(
 
     let mut tx = state.db.begin().await?;
 
-    // Verrouiller la facture dans la transaction pour éviter tout dépassement concurrent
     let montant_ttc: Option<Decimal> = sqlx::query_scalar(
         "SELECT montantTTC FROM FACTURE WHERE numFacture = ? FOR UPDATE",
     )
@@ -365,10 +543,10 @@ async fn create_reglement(
     ))
 }
 
-async fn delete_reglement(
-    State(state): State<AppState>,
+async fn delete_reglement_impl(
+    state: AppState,
     auth: AuthUser,
-    Path(num): Path<String>,
+    num: String,
 ) -> AppResult<StatusCode> {
     auth.require_direction()?;
 
@@ -402,6 +580,22 @@ async fn delete_reglement(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_reglement(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(num): Path<String>,
+) -> AppResult<StatusCode> {
+    delete_reglement_impl(state, auth, num).await
+}
+
+async fn delete_reglement_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<ReglementKeyQuery>,
+) -> AppResult<StatusCode> {
+    delete_reglement_impl(state, auth, q.num_reglement.trim().to_string()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +614,11 @@ mod tests {
     #[test]
     fn rejects_retenue_exceeding_brut_ttc() {
         assert!(compute_montant_ttc(d("10000.00"), d("20.00"), d("15000.00")).is_err());
+    }
+
+    #[test]
+    fn computes_exact_phase_contractual_cap() {
+        assert_eq!(compute_phase_cap_ht(d("240000.00"), d("25.00")), d("60000.00"));
     }
 
     #[test]

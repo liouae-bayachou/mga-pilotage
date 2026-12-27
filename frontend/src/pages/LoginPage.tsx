@@ -3,7 +3,7 @@ import { Lock } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const LoginPage: React.FC = () => {
-  const { login } = useAuth();
+  const { login, sessionNotice } = useAuth();
   const [email, setEmail] = useState('admin@mygrouparchitecture.ma');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -40,7 +40,9 @@ export const LoginPage: React.FC = () => {
           Accès sécurisé par rôle (Direction, Études, Autorisations, Administratif).
         </p>
 
-        {error && <div className="login-error">{error}</div>}
+        {(error || sessionNotice) && (
+          <div className="login-error">{error || sessionNotice}</div>
+        )}
 
         <form onSubmit={handleSubmit}>
           <div className="form-group" style={{ marginBottom: 14 }}>

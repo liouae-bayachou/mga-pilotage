@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState } from '../components/EmptyState';
 import { fmtDate, todayISO } from '../utils/format';
 import type {
@@ -58,6 +59,14 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
 }) => {
   const { user, isDirection, canManageAutorisations } = useAuth();
   const { notify } = useToast();
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    action: () => Promise<void>;
+  } | null>(null);
 
   const projetMap = new Map(projets.map((p) => [p.codeProjet, p]));
   const collabMap = new Map(collaborateurs.map((c) => [c.matriculeCollab, c]));
@@ -138,15 +147,16 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
     }
   };
 
-  const removeDossier = async (num: string) => {
-    if (!window.confirm(`Supprimer le dossier Rokhas ${num} ?`)) return;
-    try {
-      await api.deleteDossier(num);
-      notify(`Dossier ${num} supprimé.`, 'success');
-      await onRefresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
-    }
+  const askDeleteDossier = (num: string) => {
+    setConfirmState({
+      title: `Supprimer le dossier ${num}`,
+      message: `Confirmer la suppression du dossier Rokhas ${num} ? (Refusée s'il contient encore des avis de commission.)`,
+      action: async () => {
+        await api.deleteDossier(num);
+        notify(`Dossier ${num} supprimé.`, 'success');
+        await onRefresh();
+      },
+    });
   };
 
   const openCreateAvis = (numDossier: string) => {
@@ -196,12 +206,24 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
     }
   };
 
-  const removeAvis = async (idAvis: number) => {
-    if (!window.confirm('Supprimer cet avis de commission ?')) return;
+  const askDeleteAvis = (idAvis: number) => {
+    setConfirmState({
+      title: `Supprimer l’avis #${idAvis}`,
+      message: 'Supprimer cet avis de commission et recalculer le statut global du dossier ?',
+      action: async () => {
+        await api.deleteAvis(idAvis);
+        notify('Avis supprimé et statut du dossier recalculé.', 'success');
+        await onRefresh();
+      },
+    });
+  };
+
+  const runConfirm = async () => {
+    if (!confirmState) return;
+    const fn = confirmState.action;
+    setConfirmState(null);
     try {
-      await api.deleteAvis(idAvis);
-      notify('Avis supprimé et statut du dossier recalculé.', 'success');
-      await onRefresh();
+      await fn();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Suppression impossible', 'danger');
     }
@@ -214,27 +236,69 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
     return 'badge-info';
   };
 
+  const q = search.trim().toLowerCase();
+  const filtered = dossiers.filter((d) => {
+    if (statusFilter !== 'ALL' && d.statutGlobal !== statusFilter) return false;
+    if (!q) return true;
+    const prj = projetMap.get(d.codeProjet);
+    return (
+      d.numDossierRokhas.toLowerCase().includes(q) ||
+      d.codeProjet.toLowerCase().includes(q) ||
+      d.typeAutorisation.toLowerCase().includes(q) ||
+      (prj ? prj.intituleProjet.toLowerCase().includes(q) : false) ||
+      (prj ? prj.titreFoncier.toLowerCase().includes(q) : false)
+    );
+  });
+
   return (
     <div>
-      {canManageAutorisations && (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+        <div className="tabs" style={{ marginBottom: 0 }}>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={openCreateDossier}
-            disabled={projets.length === 0}
-            title={projets.length === 0 ? 'Créez d’abord un projet' : undefined}
+            className={`tab-btn ${statusFilter === 'ALL' ? 'active' : ''}`}
+            onClick={() => setStatusFilter('ALL')}
           >
-            <Plus size={15} /> Nouveau Dossier Rokhas
+            Tous ({dossiers.length})
           </button>
+          {STATUTS_DOSSIER.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className={`tab-btn ${statusFilter === s ? 'active' : ''}`}
+              onClick={() => setStatusFilter(s)}
+            >
+              {s}
+            </button>
+          ))}
         </div>
-      )}
 
-      {dossiers.length === 0 ? (
+        <div style={{ display: 'flex', gap: 10 }}>
+          <input
+            className="search-input"
+            placeholder="Filtrer n° Rokhas, projet, TF..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {canManageAutorisations && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={openCreateDossier}
+              disabled={projets.length === 0}
+              title={projets.length === 0 ? 'Créez d’abord un projet' : undefined}
+            >
+              <Plus size={15} /> Nouveau Dossier Rokhas
+            </button>
+          )}
+        </div>
+      </div>
+
+      {filtered.length === 0 ? (
         <div className="card">
           <div className="card-body">
             <EmptyState
-              title="Aucun dossier d’autorisation Rokhas"
+              title="Aucun dossier d’autorisation Rokhas correspondant"
               description="Créez un dossier d’autorisation lié à un projet (RG7) et historisez chaque passage en commission (RG8)."
               action={
                 canManageAutorisations && projets.length > 0 ? (
@@ -247,7 +311,7 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
           </div>
         </div>
       ) : (
-        dossiers.map((d) => {
+        filtered.map((d) => {
           const prj = projetMap.get(d.codeProjet);
           const suivi = collabMap.get(d.matriculeSuivi);
           return (
@@ -293,7 +357,7 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
-                      onClick={() => removeDossier(d.numDossierRokhas)}
+                      onClick={() => askDeleteDossier(d.numDossierRokhas)}
                     >
                       <Trash2 size={13} />
                     </button>
@@ -371,7 +435,7 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
                                   <button
                                     type="button"
                                     className="btn btn-danger btn-sm"
-                                    onClick={() => removeAvis(a.idAvis)}
+                                    onClick={() => askDeleteAvis(a.idAvis)}
                                   >
                                     <Trash2 size={13} />
                                   </button>
@@ -406,7 +470,7 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
               <label>N° Dossier Rokhas (PK)</label>
               <input
                 className="form-control mono"
-                placeholder="Ex : RKX-2026-0001"
+                placeholder="Ex : RKX-2026-0001 ou 124/2026"
                 value={dossierForm.numDossierRokhas}
                 onChange={(e) => setDossierForm({ ...dossierForm, numDossierRokhas: e.target.value })}
                 disabled={!!editingDossier}
@@ -499,7 +563,7 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
       <Modal
         open={!!avisTargetDossier}
         title={`Nouvel Avis de Commission — ${avisTargetDossier || ''}`}
-        subtitle="Le statut global du dossier est recalculé sur le dernier avis de chaque organisme (RG8)"
+        subtitle="Le passage automatique à 'Accordé' exige l'avis Favorable des 3 commissions principales (AU, Commune, Protection Civile)"
         onClose={() => setAvisTargetDossier(null)}
       >
         <form onSubmit={saveAvis}>
@@ -571,6 +635,14 @@ export const AutorisationsPage: React.FC<AutorisationsPageProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={!!confirmState}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        onConfirm={() => void runConfirm()}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 };

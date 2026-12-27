@@ -30,6 +30,8 @@ async fn login(
         ));
     }
 
+    state.login_limiter.check_allowed(&email)?;
+
     let row: Option<CollaborateurAuthRow> = sqlx::query_as(
         "SELECT matriculeCollab, nomCollab, prenomCollab, fonction, categorieRole,
                 numOrdreArchitecte, tauxHoraireCout, emailPro, passwordHash, actif,
@@ -41,9 +43,15 @@ async fn login(
     .fetch_optional(&state.db)
     .await?;
 
-    let row = row.ok_or_else(|| {
-        AppError::Unauthorized("Identifiants incorrects (email ou mot de passe).".to_string())
-    })?;
+    let row = match row {
+        Some(r) => r,
+        None => {
+            state.login_limiter.record_failure(&email);
+            return Err(AppError::Unauthorized(
+                "Identifiants incorrects (email ou mot de passe).".to_string(),
+            ));
+        }
+    };
 
     if !row.actif {
         return Err(AppError::Forbidden(
@@ -52,10 +60,13 @@ async fn login(
     }
 
     if !verify_password(&payload.password, &row.password_hash)? {
+        state.login_limiter.record_failure(&email);
         return Err(AppError::Unauthorized(
             "Identifiants incorrects (email ou mot de passe).".to_string(),
         ));
     }
+
+    state.login_limiter.clear(&email);
 
     let auth_user = AuthUser {
         matricule_collab: row.matricule_collab.clone(),
@@ -92,7 +103,7 @@ async fn me(
     .await?;
 
     if !user.actif {
-        return Err(AppError::Forbidden(
+        return Err(AppError::Unauthorized(
             "Ce compte collaborateur est désactivé.".to_string(),
         ));
     }

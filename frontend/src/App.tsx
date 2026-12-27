@@ -23,6 +23,20 @@ import type {
   Terrain,
 } from './types/models';
 
+const VALID_NAV_KEYS: NavKey[] = [
+  'overview',
+  'referentiels',
+  'projets',
+  'interventions',
+  'autorisations',
+  'facturation',
+];
+
+function navFromPathname(pathname: string): NavKey {
+  const seg = pathname.replace(/^\/+/, '').split('/')[0] as NavKey;
+  return VALID_NAV_KEYS.includes(seg) ? seg : 'overview';
+}
+
 const PAGE_META: Record<NavKey, { title: string; subtitle: string }> = {
   overview: {
     title: 'Vue d’Ensemble Opérationnelle',
@@ -51,10 +65,10 @@ const PAGE_META: Record<NavKey, { title: string; subtitle: string }> = {
 };
 
 const AuthenticatedApp: React.FC = () => {
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, canManageFinance } = useAuth();
   const { notify } = useToast();
 
-  const [nav, setNav] = useState<NavKey>('overview');
+  const [nav, setNav] = useState<NavKey>(() => navFromPathname(window.location.pathname));
   const [syncing, setSyncing] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -67,11 +81,76 @@ const AuthenticatedApp: React.FC = () => {
   const [dossiers, setDossiers] = useState<DossierAutorisation[]>([]);
   const [factures, setFactures] = useState<Facture[]>([]);
 
+  const navigate = useCallback((key: NavKey) => {
+    const safeKey = key === 'facturation' && !canManageFinance ? 'overview' : key;
+    setNav(safeKey);
+    const targetPath = `/${safeKey}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ nav: safeKey }, '', targetPath);
+    }
+  }, [canManageFinance]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = navFromPathname(window.location.pathname);
+      setNav(next === 'facturation' && !canManageFinance ? 'overview' : next);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [canManageFinance]);
+
+  useEffect(() => {
+    if (user && nav === 'facturation' && !canManageFinance) {
+      navigate('overview');
+    }
+  }, [user, nav, canManageFinance, navigate]);
+
+  // Chargement ciblé par domaine (évite de recharger les 9 endpoints à chaque mutation)
+  const refreshReferentiels = useCallback(async () => {
+    const [ov, depts, cols, clis, ters] = await Promise.all([
+      api.getOverview(),
+      api.listDepartements(),
+      api.listCollaborateurs(),
+      api.listClients(),
+      api.listTerrains(),
+    ]);
+    setOverview(ov);
+    setDepartements(depts);
+    setCollaborateurs(cols);
+    setClients(clis);
+    setTerrains(ters);
+  }, []);
+
+  const refreshProjets = useCallback(async () => {
+    const [ov, prjs] = await Promise.all([api.getOverview(), api.listProjets()]);
+    setOverview(ov);
+    setProjets(prjs);
+  }, []);
+
+  const refreshInterventions = useCallback(async () => {
+    const [ov, intervs] = await Promise.all([api.getOverview(), api.listInterventions()]);
+    setOverview(ov);
+    setInterventions(intervs);
+  }, []);
+
+  const refreshDossiers = useCallback(async () => {
+    const [ov, doss] = await Promise.all([api.getOverview(), api.listDossiers()]);
+    setOverview(ov);
+    setDossiers(doss);
+  }, []);
+
+  const refreshFactures = useCallback(async () => {
+    if (!canManageFinance) return;
+    const [ov, facs] = await Promise.all([api.getOverview(), api.listFactures()]);
+    setOverview(ov);
+    setFactures(facs);
+  }, [canManageFinance]);
+
   const loadAll = useCallback(async () => {
     if (!user) return;
     setSyncing(true);
     try {
-      const [ov, depts, cols, clis, ters, prjs, intervs, doss, facs] = await Promise.all([
+      const [ov, depts, cols, clis, ters, prjs, intervs, doss] = await Promise.all([
         api.getOverview(),
         api.listDepartements(),
         api.listCollaborateurs(),
@@ -80,7 +159,6 @@ const AuthenticatedApp: React.FC = () => {
         api.listProjets(),
         api.listInterventions(),
         api.listDossiers(),
-        api.listFactures(),
       ]);
       setOverview(ov);
       setDepartements(depts);
@@ -90,13 +168,19 @@ const AuthenticatedApp: React.FC = () => {
       setProjets(prjs);
       setInterventions(intervs);
       setDossiers(doss);
-      setFactures(facs);
+
+      if (canManageFinance) {
+        const facs = await api.listFactures();
+        setFactures(facs);
+      } else {
+        setFactures([]);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erreur chargement des données', 'danger');
     } finally {
       setSyncing(false);
     }
-  }, [user, notify]);
+  }, [user, canManageFinance, notify]);
 
   useEffect(() => {
     if (user) {
@@ -121,7 +205,7 @@ const AuthenticatedApp: React.FC = () => {
   return (
     <Layout
       active={nav}
-      onNavigate={setNav}
+      onNavigate={navigate}
       title={meta.title}
       subtitle={meta.subtitle}
       overview={overview}
@@ -136,14 +220,14 @@ const AuthenticatedApp: React.FC = () => {
         </button>
       }
     >
-      {nav === 'overview' && <OverviewPage overview={overview} onNavigate={setNav} />}
+      {nav === 'overview' && <OverviewPage overview={overview} onNavigate={navigate} />}
       {nav === 'referentiels' && (
         <ReferentielsPage
           clients={clients}
           terrains={terrains}
           collaborateurs={collaborateurs}
           departements={departements}
-          onRefresh={loadAll}
+          onRefresh={refreshReferentiels}
         />
       )}
       {nav === 'projets' && (
@@ -152,7 +236,9 @@ const AuthenticatedApp: React.FC = () => {
           clients={clients}
           terrains={terrains}
           collaborateurs={collaborateurs}
-          onRefresh={loadAll}
+          interventions={interventions}
+          factures={factures}
+          onRefresh={refreshProjets}
         />
       )}
       {nav === 'interventions' && (
@@ -160,7 +246,7 @@ const AuthenticatedApp: React.FC = () => {
           interventions={interventions}
           projets={projets}
           collaborateurs={collaborateurs}
-          onRefresh={loadAll}
+          onRefresh={refreshInterventions}
         />
       )}
       {nav === 'autorisations' && (
@@ -168,11 +254,11 @@ const AuthenticatedApp: React.FC = () => {
           dossiers={dossiers}
           projets={projets}
           collaborateurs={collaborateurs}
-          onRefresh={loadAll}
+          onRefresh={refreshDossiers}
         />
       )}
-      {nav === 'facturation' && (
-        <FacturationPage factures={factures} projets={projets} onRefresh={loadAll} />
+      {nav === 'facturation' && canManageFinance && (
+        <FacturationPage factures={factures} projets={projets} onRefresh={refreshFactures} />
       )}
     </Layout>
   );

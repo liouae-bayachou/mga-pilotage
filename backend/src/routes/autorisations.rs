@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{delete, get, patch, post},
     Json, Router,
 };
+use serde::Deserialize;
 
 use crate::{
     auth::{AppState, AuthUser},
@@ -39,6 +40,8 @@ const VALID_ORGANISMES: &[&str] = &[
     "ONEE",
 ];
 
+const CORE_COMMISSIONS: &[&str] = &["Agence Urbaine", "Commune", "Protection Civile"];
+
 const VALID_TYPES_AVIS: &[&str] = &[
     "Favorable",
     "Défavorable avec réserves",
@@ -47,9 +50,21 @@ const VALID_TYPES_AVIS: &[&str] = &[
 
 const VALID_STATUTS_RELANCE: &[&str] = &["À relancer", "Relancé", "Clôturé"];
 
+#[derive(Deserialize)]
+struct DossierKeyQuery {
+    #[serde(rename = "numDossierRokhas")]
+    num_dossier_rokhas: String,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/dossiers", get(list_dossiers).post(create_dossier))
+        // Routes query-param slash-safe (ex: RKX/2026/14)
+        .route(
+            "/dossiers/item",
+            get(get_dossier_q).put(update_dossier_q).delete(delete_dossier_q),
+        )
+        .route("/dossiers/item/avis", post(create_avis_q))
         .route(
             "/dossiers/:num",
             get(get_dossier).put(update_dossier).delete(delete_dossier),
@@ -59,15 +74,26 @@ pub fn router() -> Router<AppState> {
         .route("/avis/:id", delete(delete_avis))
 }
 
-/// Calcule le statut global cohérent d'un dossier Rokhas à partir du DERNIER avis de chaque organisme.
-/// Corrige le bug du prototype où un seul avis Favorable (ex: Commune) écrasait les réserves
-/// encore ouvertes d'un autre organisme (ex: Agence Urbaine).
-pub fn compute_dossier_status(avis_list: &[AvisCommission]) -> &'static str {
+/// Calcule le statut global d'un dossier Rokhas à partir du DERNIER avis de chaque organisme :
+/// - Préserve un statut explicite 'Refusé' (ne l'écrase jamais silencieusement).
+/// - Tout organisme ayant un dernier avis 'Défavorable avec réserves' -> 'En cours (Réserves)'.
+/// - Sinon tout organisme ayant un dernier avis 'Sursis à statuer' -> 'Sursis à statuer'.
+/// - Passage automatique à 'Accordé' uniquement si les 3 commissions principales
+///   (Agence Urbaine, Commune, Protection Civile) ont toutes rendu un dernier avis 'Favorable'
+///   (ou si le dossier était déjà explicitement marqué 'Accordé').
+/// - Sinon reste 'En instruction' (évite le faux 'Accordé' après un seul avis favorable).
+pub fn compute_dossier_status(
+    current_status: &str,
+    avis_list: &[AvisCommission],
+) -> &'static str {
+    if current_status == "Refusé" {
+        return "Refusé";
+    }
+
     if avis_list.is_empty() {
         return "En instruction";
     }
 
-    // Dernier avis par organisme (trié par datePassage, puis idAvis)
     let mut latest_by_org: HashMap<&str, &AvisCommission> = HashMap::new();
     for avis in avis_list {
         latest_by_org
@@ -96,7 +122,17 @@ pub fn compute_dossier_status(avis_list: &[AvisCommission]) -> &'static str {
     } else if has_sursis {
         "Sursis à statuer"
     } else {
-        "Accordé"
+        let all_core_favorable = CORE_COMMISSIONS.iter().all(|org| {
+            latest_by_org
+                .get(org)
+                .map(|a| a.type_avis == "Favorable")
+                .unwrap_or(false)
+        });
+        if all_core_favorable || current_status == "Accordé" {
+            "Accordé"
+        } else {
+            "En instruction"
+        }
     }
 }
 
@@ -104,6 +140,13 @@ async fn resync_dossier_status(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     num_dossier: &str,
 ) -> AppResult<String> {
+    let current_status: String = sqlx::query_scalar(
+        "SELECT statutGlobal FROM DOSSIER_AUTORISATION WHERE numDossierRokhas = ?",
+    )
+    .bind(num_dossier)
+    .fetch_one(&mut **tx)
+    .await?;
+
     let avis_list = sqlx::query_as::<_, AvisCommission>(
         "SELECT idAvis, organisme, datePassage, typeAvis, motifReserves,
                 dateRelancePrevue, statutRelance, numDossierRokhas
@@ -115,7 +158,7 @@ async fn resync_dossier_status(
     .fetch_all(&mut **tx)
     .await?;
 
-    let computed = compute_dossier_status(&avis_list);
+    let computed = compute_dossier_status(&current_status, &avis_list);
 
     sqlx::query("UPDATE DOSSIER_AUTORISATION SET statutGlobal = ? WHERE numDossierRokhas = ?")
         .bind(computed)
@@ -126,26 +169,49 @@ async fn resync_dossier_status(
     Ok(computed.to_string())
 }
 
-async fn list_dossiers(
-    State(state): State<AppState>,
-    _auth: AuthUser,
-) -> AppResult<Json<Vec<DossierWithAvis>>> {
-    let dossiers = sqlx::query_as::<_, DossierAutorisation>(
+async fn fetch_dossier_with_avis(state: &AppState, num: &str) -> AppResult<DossierWithAvis> {
+    let dossier = sqlx::query_as::<_, DossierAutorisation>(
         "SELECT numDossierRokhas, typeAutorisation, dateDepot, statutGlobal, codeProjet, matriculeSuivi
          FROM DOSSIER_AUTORISATION
-         ORDER BY dateDepot DESC, numDossierRokhas DESC",
+         WHERE numDossierRokhas = ?",
     )
-    .fetch_all(&state.db)
+    .bind(num)
+    .fetch_one(&state.db)
     .await?;
 
     let avis = sqlx::query_as::<_, AvisCommission>(
         "SELECT idAvis, organisme, datePassage, typeAvis, motifReserves,
                 dateRelancePrevue, statutRelance, numDossierRokhas
          FROM AVIS_COMMISSION
+         WHERE numDossierRokhas = ?
          ORDER BY datePassage DESC, idAvis DESC",
     )
+    .bind(num)
     .fetch_all(&state.db)
     .await?;
+
+    Ok(DossierWithAvis { dossier, avis })
+}
+
+async fn list_dossiers(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> AppResult<Json<Vec<DossierWithAvis>>> {
+    let (dossiers, avis) = tokio::try_join!(
+        sqlx::query_as::<_, DossierAutorisation>(
+            "SELECT numDossierRokhas, typeAutorisation, dateDepot, statutGlobal, codeProjet, matriculeSuivi
+             FROM DOSSIER_AUTORISATION
+             ORDER BY dateDepot DESC, numDossierRokhas DESC",
+        )
+        .fetch_all(&state.db),
+        sqlx::query_as::<_, AvisCommission>(
+            "SELECT idAvis, organisme, datePassage, typeAvis, motifReserves,
+                    dateRelancePrevue, statutRelance, numDossierRokhas
+             FROM AVIS_COMMISSION
+             ORDER BY datePassage DESC, idAvis DESC",
+        )
+        .fetch_all(&state.db)
+    )?;
 
     let mut avis_by_dossier: HashMap<String, Vec<AvisCommission>> = HashMap::new();
     for a in avis {
@@ -176,27 +242,17 @@ async fn get_dossier(
     _auth: AuthUser,
     Path(num): Path<String>,
 ) -> AppResult<Json<DossierWithAvis>> {
-    let dossier = sqlx::query_as::<_, DossierAutorisation>(
-        "SELECT numDossierRokhas, typeAutorisation, dateDepot, statutGlobal, codeProjet, matriculeSuivi
-         FROM DOSSIER_AUTORISATION
-         WHERE numDossierRokhas = ?",
-    )
-    .bind(&num)
-    .fetch_one(&state.db)
-    .await?;
+    Ok(Json(fetch_dossier_with_avis(&state, &num).await?))
+}
 
-    let avis = sqlx::query_as::<_, AvisCommission>(
-        "SELECT idAvis, organisme, datePassage, typeAvis, motifReserves,
-                dateRelancePrevue, statutRelance, numDossierRokhas
-         FROM AVIS_COMMISSION
-         WHERE numDossierRokhas = ?
-         ORDER BY datePassage DESC, idAvis DESC",
-    )
-    .bind(&num)
-    .fetch_all(&state.db)
-    .await?;
-
-    Ok(Json(DossierWithAvis { dossier, avis }))
+async fn get_dossier_q(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Query(q): Query<DossierKeyQuery>,
+) -> AppResult<Json<DossierWithAvis>> {
+    Ok(Json(
+        fetch_dossier_with_avis(&state, q.num_dossier_rokhas.trim()).await?,
+    ))
 }
 
 async fn create_dossier(
@@ -233,15 +289,15 @@ async fn create_dossier(
     .execute(&state.db)
     .await?;
 
-    let created = get_dossier(State(state), auth, Path(num)).await?.0;
+    let created = fetch_dossier_with_avis(&state, &num).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn update_dossier(
-    State(state): State<AppState>,
+async fn update_dossier_impl(
+    state: AppState,
     auth: AuthUser,
-    Path(num): Path<String>,
-    Json(payload): Json<UpdateDossierRequest>,
+    num: String,
+    payload: UpdateDossierRequest,
 ) -> AppResult<Json<DossierWithAvis>> {
     auth.require_autorisations()?;
 
@@ -278,14 +334,28 @@ async fn update_dossier(
         )));
     }
 
-    get_dossier(State(state), auth, Path(num)).await
+    Ok(Json(fetch_dossier_with_avis(&state, &num).await?))
 }
 
-async fn delete_dossier(
+async fn update_dossier(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(num): Path<String>,
-) -> AppResult<StatusCode> {
+    Json(payload): Json<UpdateDossierRequest>,
+) -> AppResult<Json<DossierWithAvis>> {
+    update_dossier_impl(state, auth, num, payload).await
+}
+
+async fn update_dossier_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<DossierKeyQuery>,
+    Json(payload): Json<UpdateDossierRequest>,
+) -> AppResult<Json<DossierWithAvis>> {
+    update_dossier_impl(state, auth, q.num_dossier_rokhas.trim().to_string(), payload).await
+}
+
+async fn delete_dossier_impl(state: AppState, auth: AuthUser, num: String) -> AppResult<StatusCode> {
     auth.require_direction()?;
 
     let res = sqlx::query("DELETE FROM DOSSIER_AUTORISATION WHERE numDossierRokhas = ?")
@@ -301,11 +371,27 @@ async fn delete_dossier(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn create_avis(
+async fn delete_dossier(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(num): Path<String>,
-    Json(payload): Json<CreateAvisRequest>,
+) -> AppResult<StatusCode> {
+    delete_dossier_impl(state, auth, num).await
+}
+
+async fn delete_dossier_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<DossierKeyQuery>,
+) -> AppResult<StatusCode> {
+    delete_dossier_impl(state, auth, q.num_dossier_rokhas.trim().to_string()).await
+}
+
+async fn create_avis_impl(
+    state: AppState,
+    auth: AuthUser,
+    num: String,
+    payload: CreateAvisRequest,
 ) -> AppResult<(StatusCode, Json<DossierWithAvis>)> {
     auth.require_autorisations()?;
 
@@ -345,7 +431,6 @@ async fn create_avis(
 
     let mut tx = state.db.begin().await?;
 
-    // Vérifier que le dossier existe
     let exists: Option<String> = sqlx::query_scalar(
         "SELECT numDossierRokhas FROM DOSSIER_AUTORISATION WHERE numDossierRokhas = ? FOR UPDATE",
     )
@@ -359,7 +444,6 @@ async fn create_avis(
         )));
     }
 
-    // Si un nouvel avis Favorable arrive pour un organisme, clôturer les anciennes relances de ce même organisme sur ce dossier
     if payload.type_avis == "Favorable" {
         sqlx::query(
             "UPDATE AVIS_COMMISSION
@@ -388,12 +472,29 @@ async fn create_avis(
     .execute(&mut *tx)
     .await?;
 
-    // Recalcul exact du statut global multi-organismes
     resync_dossier_status(&mut tx, &num).await?;
     tx.commit().await?;
 
-    let updated = get_dossier(State(state), auth, Path(num)).await?.0;
+    let updated = fetch_dossier_with_avis(&state, &num).await?;
     Ok((StatusCode::CREATED, Json(updated)))
+}
+
+async fn create_avis(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(num): Path<String>,
+    Json(payload): Json<CreateAvisRequest>,
+) -> AppResult<(StatusCode, Json<DossierWithAvis>)> {
+    create_avis_impl(state, auth, num, payload).await
+}
+
+async fn create_avis_q(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<DossierKeyQuery>,
+    Json(payload): Json<CreateAvisRequest>,
+) -> AppResult<(StatusCode, Json<DossierWithAvis>)> {
+    create_avis_impl(state, auth, q.num_dossier_rokhas.trim().to_string(), payload).await
 }
 
 async fn update_avis_relance(
@@ -491,8 +592,14 @@ mod tests {
             motif_reserves: None,
             date_relance_prevue: None,
             statut_relance: "Clôturé".to_string(),
-            num_dossier_rokhas: "RKX-TEST".to_string(),
+            num_dossier_rokhas: "RKX/2026/01".to_string(),
         }
+    }
+
+    #[test]
+    fn single_favorable_stays_en_instruction_until_all_core_commissions_approve() {
+        let avis = vec![mk_avis(1, "Commune", 10, "Favorable")];
+        assert_eq!(compute_dossier_status("En instruction", &avis), "En instruction");
     }
 
     #[test]
@@ -501,16 +608,26 @@ mod tests {
             mk_avis(1, "Agence Urbaine", 10, "Défavorable avec réserves"),
             mk_avis(2, "Commune", 15, "Favorable"),
         ];
-        assert_eq!(compute_dossier_status(&avis), "En cours (Réserves)");
+        assert_eq!(
+            compute_dossier_status("En instruction", &avis),
+            "En cours (Réserves)"
+        );
     }
 
     #[test]
-    fn dossier_becomes_accorde_only_when_every_organism_latest_is_favorable() {
+    fn all_three_core_commissions_favorable_becomes_accorde() {
         let avis = vec![
             mk_avis(1, "Agence Urbaine", 10, "Défavorable avec réserves"),
             mk_avis(2, "Commune", 15, "Favorable"),
-            mk_avis(3, "Agence Urbaine", 20, "Favorable"),
+            mk_avis(3, "Protection Civile", 18, "Favorable"),
+            mk_avis(4, "Agence Urbaine", 20, "Favorable"),
         ];
-        assert_eq!(compute_dossier_status(&avis), "Accordé");
+        assert_eq!(compute_dossier_status("En cours (Réserves)", &avis), "Accordé");
+    }
+
+    #[test]
+    fn explicit_refuse_status_is_preserved() {
+        let avis = vec![mk_avis(1, "Commune", 10, "Favorable")];
+        assert_eq!(compute_dossier_status("Refusé", &avis), "Refusé");
     }
 }

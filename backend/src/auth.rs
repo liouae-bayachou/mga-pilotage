@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration as StdDuration, Instant},
+};
 
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -12,14 +16,67 @@ use axum::{
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use sqlx::MySqlPool;
+use sqlx::{FromRow, MySqlPool};
 
 use crate::{config::Config, error::AppError};
+
+/// Limiteur anti brute-force en mémoire pour `/api/auth/login`
+#[derive(Clone, Debug)]
+pub struct LoginRateLimiter {
+    max_attempts: usize,
+    window: StdDuration,
+    attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new(max_attempts: usize, window_secs: u64) -> Self {
+        Self {
+            max_attempts,
+            window: StdDuration::from_secs(window_secs),
+            attempts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn check_allowed(&self, key: &str) -> Result<(), AppError> {
+        let now = Instant::now();
+        let mut map = self
+            .attempts
+            .lock()
+            .map_err(|_| AppError::Internal("Verrou rate limiter indisponible".to_string()))?;
+
+        if let Some(list) = map.get_mut(key) {
+            list.retain(|ts| now.duration_since(*ts) < self.window);
+            if list.len() >= self.max_attempts {
+                return Err(AppError::TooManyRequests(
+                    "Trop de tentatives de connexion échouées. Réessayez dans quelques minutes."
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        if let Ok(mut map) = self.attempts.lock() {
+            let now = Instant::now();
+            let entry = map.entry(key.to_string()).or_default();
+            entry.retain(|ts| now.duration_since(*ts) < self.window);
+            entry.push(now);
+        }
+    }
+
+    pub fn clear(&self, key: &str) {
+        if let Ok(mut map) = self.attempts.lock() {
+            map.remove(key);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: MySqlPool,
     pub config: Arc<Config>,
+    pub login_limiter: LoginRateLimiter,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,13 +99,26 @@ pub struct AuthUser {
     pub is_ona: bool,
 }
 
+#[derive(Debug, FromRow)]
+struct LiveUserStatusRow {
+    #[sqlx(rename = "emailPro")]
+    email_pro: String,
+    #[sqlx(rename = "codeDept")]
+    code_dept: String,
+    #[sqlx(rename = "categorieRole")]
+    categorie_role: String,
+    #[sqlx(rename = "numOrdreArchitecte")]
+    num_ordre_architecte: Option<String>,
+    actif: bool,
+}
+
 impl AuthUser {
     /// Direction & Architectes Associés (pôle DIR)
     pub fn is_direction(&self) -> bool {
         self.code_dept == "DIR" || self.categorie_role == "Direction"
     }
 
-    /// Direction ou Chef d'Agence / Études (peut gérer projets, phases, validation heures)
+    /// Direction ou Chef d'Agence / Architecte ONA du pôle Études
     pub fn can_manage_studies(&self) -> bool {
         self.is_direction() || (self.code_dept == "ETU" && self.is_ona)
     }
@@ -61,6 +131,19 @@ impl AuthUser {
     /// Direction ou Pôle Administratif & Financier (Factures & Règlements)
     pub fn can_manage_finance(&self) -> bool {
         self.is_direction() || self.code_dept == "ADM" || self.categorie_role == "Administratif"
+    }
+
+    /// Peuvent créer/modifier Clients & Terrains (bloque Projeteurs/Dessinateurs juniors)
+    pub fn can_manage_referentiels(&self) -> bool {
+        self.is_direction()
+            || self.can_manage_studies()
+            || self.can_manage_autorisations()
+            || self.can_manage_finance()
+    }
+
+    /// Peuvent consulter les coûts salariaux horaires des collègues
+    pub fn can_view_salary_rates(&self) -> bool {
+        self.is_direction() || self.can_manage_studies() || self.can_manage_finance()
     }
 
     pub fn require_direction(&self) -> Result<(), AppError> {
@@ -100,6 +183,17 @@ impl AuthUser {
         } else {
             Err(AppError::Forbidden(
                 "Action réservée au Pôle Administratif & Financier ou à la Direction.".to_string(),
+            ))
+        }
+    }
+
+    pub fn require_referentiels_write(&self) -> Result<(), AppError> {
+        if self.can_manage_referentiels() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Modification des référentiels Clients/Terrains réservée aux responsables de pôles et à la Direction."
+                    .to_string(),
             ))
         }
     }
@@ -181,12 +275,36 @@ impl FromRequestParts<AppState> for AuthUser {
 
         let claims = decode_jwt(token, &state.config)?;
 
+        // Vérification temps réel en base : révocation immédiate si compte désactivé ou rôle modifié
+        let live: Option<LiveUserStatusRow> = sqlx::query_as(
+            "SELECT emailPro, codeDept, categorieRole, numOrdreArchitecte, actif
+             FROM COLLABORATEUR
+             WHERE matriculeCollab = ?",
+        )
+        .bind(&claims.sub)
+        .fetch_optional(&state.db)
+        .await?;
+
+        let live = live.ok_or_else(|| {
+            AppError::Unauthorized("Compte collaborateur introuvable.".to_string())
+        })?;
+
+        if !live.actif {
+            return Err(AppError::Unauthorized(
+                "Votre compte a été désactivé. Session révoquée.".to_string(),
+            ));
+        }
+
         Ok(AuthUser {
             matricule_collab: claims.sub,
-            email_pro: claims.email,
-            code_dept: claims.dept,
-            categorie_role: claims.role,
-            is_ona: claims.is_ona,
+            email_pro: live.email_pro,
+            code_dept: live.code_dept,
+            categorie_role: live.categorie_role,
+            is_ona: live
+                .num_ordre_architecte
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
         })
     }
 }
@@ -212,4 +330,25 @@ pub async fn finalize_bootstrap_passwords(db: &MySqlPool) -> Result<(), AppError
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_blocks_after_max_attempts_and_clears() {
+        let limiter = LoginRateLimiter::new(3, 60);
+        assert!(limiter.check_allowed("user@mga.ma").is_ok());
+        limiter.record_failure("user@mga.ma");
+        limiter.record_failure("user@mga.ma");
+        assert!(limiter.check_allowed("user@mga.ma").is_ok());
+        limiter.record_failure("user@mga.ma");
+        assert!(matches!(
+            limiter.check_allowed("user@mga.ma"),
+            Err(AppError::TooManyRequests(_))
+        ));
+        limiter.clear("user@mga.ma");
+        assert!(limiter.check_allowed("user@mga.ma").is_ok());
+    }
 }
