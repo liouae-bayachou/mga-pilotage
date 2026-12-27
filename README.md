@@ -4,6 +4,9 @@ Application web de gestion opérationnelle basée sur le modèle relationnel **M
 
 La base démarre **vierge de toute donnée fictive métier** (aucun client, terrain, projet ou facture d'exemple pré-rempli) : seuls les 4 départements structurels et un compte administrateur/architecte bootstrap sont créés pour permettre la première connexion et la saisie immédiate de vos données réelles.
 
+## Documentation
+- **Rapport du projet (Étude, RG1–RG10, UML, MLD 3FN & SQL)** : [`docs/Rapport_Projet_BDD_My_Group_Architecture_SARL.pdf`](docs/Rapport_Projet_BDD_My_Group_Architecture_SARL.pdf)
+
 ## Stack Technique
 - **Base de données** : MySQL 8.0 (strictement fidèle au MLD 3FN : `DEPARTEMENT`, `COLLABORATEUR`, `CLIENT`, `TERRAIN`, `PROJET`, `PHASE_PROJET`, `INTERVENTION`, `DOSSIER_AUTORISATION`, `AVIS_COMMISSION`, `FACTURE`, `REGLEMENT`)
 - **Backend** : Rust (`axum`, `sqlx`, `rust_decimal`, `argon2`, `jsonwebtoken`)
