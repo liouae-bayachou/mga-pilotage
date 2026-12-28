@@ -1,7 +1,6 @@
 -- ============================================================================
--- MGA Pilotage — Initialisation structurelle minimale (My Group Architecture SARL)
--- Aucune donnée fictive métier (clients, terrains, projets, factures, etc.).
--- Contient uniquement :
+-- MGA Pilotage — Initialisation structurelle  (My Group Architecture SARL)
+-- Contient :
 --   1. Les 4 départements structurels du cabinet (RG3)
 --   2. Un compte administrateur/architecte initial pour la première connexion
 --      (modifiable ou complétable depuis l'application).

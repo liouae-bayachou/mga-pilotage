@@ -1,6 +1,6 @@
 -- ============================================================================
 -- MGA Pilotage — My Group Architecture SARL (Rabat)
--- Migration 001 : Schéma MySQL 8.0 strictement fidèle au MLD 3FN (11 tables)
+-- Migration 001 : Schéma MySQL 8.0 
 -- Règles de Gestion : RG1 à RG10 (Loi 016-89 / ONA & Circuit Rokhas)
 -- ============================================================================
 
